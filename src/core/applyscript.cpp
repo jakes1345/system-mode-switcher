@@ -387,6 +387,42 @@ done)BASH");
     citadel_restore "$q/read_ahead_kb"
 done)BASH");
 
+    // Gaming latency knobs (TuneD latency-performance, CachyOS-Settings, GameMode); every one is saved and restored
+    if (t.gpuPerformance)
+        L << sh(R"BASH(echo "LATENCY: numa_balancing/timer_migration off, MGLRU on, KSM off, NVMe APST off, C-states capped"
+for kv in numa_balancing=0 timer_migration=0 stat_interval=10; do
+    f=/proc/sys/kernel/${kv%%=*}; [ -e "$f" ] || f=/proc/sys/vm/${kv%%=*}
+    [ -e "$f" ] || continue
+    citadel_save "$f"; citadel_set "${kv#*=}" "$f" "sysctl ${kv%%=*}"
+done
+f=/sys/kernel/mm/lru_gen/enabled
+if [ -e "$f" ]; then citadel_save "$f"; citadel_write y "$f" || true; fi
+f=/sys/kernel/mm/ksm/run
+if [ -e "$f" ]; then citadel_save "$f"; citadel_set 0 "$f" "KSM"; fi
+for d in /sys/class/nvme/nvme[0-9]*/device/power; do
+    [ -e "$d/pm_qos_latency_tolerance_us" ] || continue
+    citadel_save "$d/pm_qos_latency_tolerance_us"
+    citadel_set 0 "$d/pm_qos_latency_tolerance_us" "${d%/device/power} APST latency tolerance"
+done
+if [ -c /dev/cpu_dma_latency ] && ! { [ -r "$CITADEL_STATE/cstate.pid" ] && kill -0 "$(cat "$CITADEL_STATE/cstate.pid")" 2>/dev/null; }; then
+    setsid bash -c 'exec 3>/dev/cpu_dma_latency; printf "\0\0\0\0" >&3; exec sleep infinity' </dev/null >/dev/null 2>&1 &
+    echo $! > "$CITADEL_STATE/cstate.pid"
+    sleep 0.2
+    if kill -0 "$(cat "$CITADEL_STATE/cstate.pid")" 2>/dev/null; then
+        echo "LATENCY: cpu_dma_latency=0 held by pid $(cat "$CITADEL_STATE/cstate.pid") (deep C-states blocked)"
+    else
+        citadel_warn "cpu_dma_latency holder exited immediately"; rm -f "$CITADEL_STATE/cstate.pid"
+    fi
+fi)BASH");
+    else
+        L << sh(R"BASH(for f in /proc/sys/kernel/numa_balancing /proc/sys/kernel/timer_migration /proc/sys/vm/stat_interval \
+         /sys/kernel/mm/lru_gen/enabled /sys/kernel/mm/ksm/run; do citadel_restore "$f"; done
+for d in /sys/class/nvme/nvme[0-9]*/device/power; do citadel_restore "$d/pm_qos_latency_tolerance_us"; done
+if [ -r "$CITADEL_STATE/cstate.pid" ]; then
+    kill "$(cat "$CITADEL_STATE/cstate.pid")" 2>/dev/null || true
+    rm -f "$CITADEL_STATE/cstate.pid"
+fi)BASH");
+
     // Red Team: drop the page cache and cycle swap
     if (t.clearRamOnExit)
         L << sh(R"BASH(echo "SHADOW PROTOCOL: Wiping PageCache and Swap Space to eliminate forensics..."
