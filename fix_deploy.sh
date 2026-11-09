@@ -53,6 +53,6 @@ echo "════════════════════════�
 echo "  ✅ DEPLOYMENT COMPLETE"
 echo ""
 echo "  Test it:"
-echo "    python3 /home/jack/system-mode-switcher/citadel_cli.py set Gaming"
-echo "    sleep 12 && tail -10 /home/jack/system-mode-switcher/logs/citadel.log"
+echo "    obsidian-citadel-cli set Gaming"
+echo "    sleep 12 && journalctl -u citadel-hub -n 10"
 echo "═══════════════════════════════════════════════════════════════"

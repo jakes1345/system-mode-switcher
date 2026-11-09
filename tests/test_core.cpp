@@ -1,0 +1,616 @@
+// Config, TOML, apply-script and process-detection tests.
+#include "core/applyscript.h"
+#include "core/config.h"
+#include "core/probes.h"
+#include "core/protocol.h"
+#include "core/shell.h"
+#include "core/toml.h"
+
+#include <QDir>
+#include <QFile>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QTemporaryDir>
+#include <QThread>
+#include <QtTest>
+#include <unistd.h>
+
+using namespace citadel;
+
+namespace {
+
+QList<ProcessConfig> defaults() { return defaultProcesses(); }
+
+ProcessConfig defaultProcess(const QString& id)
+{
+    for (const auto& p : defaultProcesses())
+        if (p.id == id)
+            return p;
+    return {};
+}
+
+ProcessConfig proc(const QString& id, const QString& grep, const QString& start, const QString& stop = {},
+                   const QString& kind = QStringLiteral("process"))
+{
+    return ProcessConfig{id, id, QString(), grep, start, stop, kind};
+}
+
+// A request like the Python tests' _script(): nothing to do unless told
+ApplyRequest request()
+{
+    ApplyRequest r;
+    r.gpu = GpuVendor::Unknown;
+    r.account = std::nullopt;
+    return r;
+}
+
+bool writeFile(const QString& path, const QByteArray& data)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly))
+        return false;
+    f.write(data);
+    return true;
+}
+
+struct BashRun {
+    int code;
+    QString out;
+    QString err;
+};
+
+// Run `script` with fake commands (name -> bash body) first on PATH
+BashRun runWithFakes(const QString& script, const QHash<QString, QString>& fakes,
+                     const QHash<QString, QString>& env = {})
+{
+    QTemporaryDir tmp;
+    tmp.setAutoRemove(true);
+    for (auto it = fakes.cbegin(); it != fakes.cend(); ++it) {
+        const QString path = tmp.filePath(it.key());
+        writeFile(path, (QStringLiteral("#!/bin/bash\n") + it.value() + u'\n').toUtf8());
+        QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    }
+    const QString scriptPath = tmp.filePath(QStringLiteral("apply.sh"));
+    writeFile(scriptPath, script.toUtf8());
+    QProcess p;
+    QProcessEnvironment e = QProcessEnvironment::systemEnvironment();
+    e.insert(QStringLiteral("PATH"), tmp.path() + u':' + e.value(QStringLiteral("PATH")));
+    for (auto it = env.cbegin(); it != env.cend(); ++it)
+        e.insert(it.key(), it.value());
+    p.setProcessEnvironment(e);
+    p.start(QStringLiteral("bash"), {scriptPath});
+    p.waitForFinished(30000);
+    return {p.exitCode(), QString::fromUtf8(p.readAllStandardOutput()), QString::fromUtf8(p.readAllStandardError())};
+}
+
+// A process whose command line reads `cmdline` (bash exec -a)
+QProcess* spawnNamed(const QString& cmdline)
+{
+    auto* p = new QProcess;
+    p->start(QStringLiteral("bash"), {QStringLiteral("-c"), QStringLiteral("exec -a \"%1\" sleep 30").arg(cmdline)});
+    p->waitForStarted();
+    QThread::msleep(200);
+    return p;
+}
+
+void reap(QProcess* p)
+{
+    p->kill();
+    p->waitForFinished();
+    delete p;
+}
+
+// Real command lines of the default host processes, and ones that only mention them
+const QHash<QString, QStringList> kHostPrograms{
+    {QStringLiteral("qdrant"),
+     {QStringLiteral("qdrant --config-path /etc/qdrant/config.yaml"), QStringLiteral("/usr/local/bin/qdrant")}},
+    {QStringLiteral("shadow-sentinel"), {QStringLiteral("python3 -m shadowcypher.core.irc_bot")}},
+    {QStringLiteral("shadow-hub"), {QStringLiteral("/home/jack/ShadowCypher/.venv/bin/python3.12 -m shadowcypher.core.hub")}},
+    {QStringLiteral("friday-hands"),
+     {QStringLiteral("/media/jack/New Volume/FRIDAY_AI/friday-hands/.venv/bin/python -m uvicorn"
+                     " hands_server:app --host 127.0.0.1 --port 8102")}},
+};
+const QStringList kBystanders{
+    QStringLiteral("/opt/google/chrome/chrome --type=renderer --renderer-client-id=8102 --field-trial-handle=3,i,81020"),
+    QStringLiteral("nvim qdrant-notes.md"),
+    QStringLiteral("python3 -m shadowcypher.core.hub_tests"),
+    QStringLiteral("bash -c pgrep -af 'friday_hands|8102'"),
+    QStringLiteral("bash -c python3 -m shadowcypher.core.hub"),
+};
+
+}  // namespace
+
+class TestCore : public QObject {
+    Q_OBJECT
+
+private slots:
+    void initTestCase()
+    {
+        qunsetenv("CITADEL_USER");
+        qunsetenv("SHADOW_ROOT");
+    }
+
+    // ── TOML ────────────────────────────────────────────────────────────────
+
+    void tomlParsesTheConfigSubset()
+    {
+        QString err;
+        // Plain string pieces: moc misreads '#' lines inside raw string literals
+        auto doc = toml::parse("# comment\n"
+                               "title = \"a \\\"q\\\" \\u00e9\"   # trailing\n"
+                               "lit = 'C:\\path'\n"
+                               "multi = \"\"\"\nline1\nline2 \\\n   joined\"\"\"\n"
+                               "n = 1_000\n"
+                               "neg = -17\n"
+                               "hex = 0xff\n"
+                               "f = 6.5e-1\n"
+                               "yes = true\n"
+                               "when = 1979-05-27 07:32:00\n"
+                               "arr = [1, 2,\n  3, ]  # trailing comma ok\n"
+                               "inline = { a = 1, b.c = \"x\" }\n"
+                               "[profile.\"AI + Dev\".tweaks]\n"
+                               "swappiness = 30\n"
+                               "[[service]]\nname = \"a\"\n"
+                               "[[service]]\nname = \"b\"\n",
+                               &err);
+        QVERIFY2(doc, qPrintable(err));
+        QCOMPARE(doc->get(QStringLiteral("title"))->str, QStringLiteral("a \"q\" é"));
+        QCOMPARE(doc->get(QStringLiteral("lit"))->str, QStringLiteral("C:\\path"));
+        QCOMPARE(doc->get(QStringLiteral("multi"))->str, QStringLiteral("line1\nline2 joined"));
+        QCOMPARE(doc->get(QStringLiteral("n"))->integer, 1000);
+        QCOMPARE(doc->get(QStringLiteral("neg"))->integer, -17);
+        QCOMPARE(doc->get(QStringLiteral("hex"))->integer, 255);
+        QCOMPARE(doc->get(QStringLiteral("f"))->real, 0.65);
+        QVERIFY(doc->get(QStringLiteral("yes"))->boolean);
+        QCOMPARE(doc->get(QStringLiteral("when"))->str, QStringLiteral("1979-05-27 07:32:00"));
+        QCOMPARE(doc->get(QStringLiteral("arr"))->array.size(), 3);
+        QCOMPARE(doc->get(QStringLiteral("inline"))->get(QStringLiteral("b"))->get(QStringLiteral("c"))->str,
+                 QStringLiteral("x"));
+        const toml::Value* tw = doc->get(QStringLiteral("profile"))->get(QStringLiteral("AI + Dev"))->get(QStringLiteral("tweaks"));
+        QCOMPARE(tw->get(QStringLiteral("swappiness"))->integer, 30);
+        QCOMPARE(doc->get(QStringLiteral("service"))->array.size(), 2);
+        // Key order is kept
+        QCOMPARE(doc->keys.first(), QStringLiteral("title"));
+    }
+
+    void tomlRejectsMalformedInput_data()
+    {
+        QTest::addColumn<QByteArray>("doc");
+        QTest::newRow("duplicate key") << QByteArray("a = 1\na = 2\n");
+        QTest::newRow("table twice") << QByteArray("[a]\n[a]\n");
+        QTest::newRow("bad escape") << QByteArray("a = \"\\q\"\n");
+        QTest::newRow("unterminated") << QByteArray("a = \"abc\n");
+        QTest::newRow("no value") << QByteArray("a =\n");
+        QTest::newRow("garbage after value") << QByteArray("a = 1 2\n");
+        QTest::newRow("leading zero") << QByteArray("a = 012\n");
+        QTest::newRow("overflow") << QByteArray("a = 99999999999999999999\n");
+        QTest::newRow("extend inline") << QByteArray("a = {b = 1}\n[a.c]\n");
+        QTest::newRow("deep nesting") << QByteArray("a = ") + QByteArray(200, '[') + QByteArray(200, ']') + "\n";
+        QTest::newRow("invalid utf8") << QByteArray("a = \"\xff\"\n");
+        QTest::newRow("control char") << QByteArray("a = \"x\x01y\"\n");
+    }
+
+    void tomlRejectsMalformedInput()
+    {
+        QFETCH(QByteArray, doc);
+        QString err;
+        QVERIFY(!toml::parse(doc, &err));
+        QVERIFY(!err.isEmpty());
+    }
+
+    // ── Config ──────────────────────────────────────────────────────────────
+
+    void loadDefaultConfig()
+    {
+        Config c = loadConfig(QStringLiteral("/nonexistent/path.toml"));
+        QVERIFY(c.profiles.find(QStringLiteral("Gaming")));
+        QVERIFY(c.profiles.find(QStringLiteral("Programming")));
+        QVERIFY(!c.services.isEmpty());
+        QVERIFY(c.loadError.isEmpty());
+        QCOMPARE(c.profiles.names().first(), QStringLiteral("Gaming"));
+    }
+
+    void malformedConfigFallsBackToDefaults()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("bad.toml"));
+        writeFile(path, "[[profile\n");
+        Config c = loadConfig(path);
+        QVERIFY(!c.loadError.isEmpty());
+        QVERIFY(c.profiles.find(QStringLiteral("Gaming")));
+    }
+
+    void saveLoadRoundtrip()
+    {
+        QTemporaryDir dir;
+        Config original = loadConfig(QStringLiteral("/nonexistent/path.toml"));
+        ProfileConfig p;
+        p.name = QStringLiteral("Test \"Profile\"");
+        p.description = QStringLiteral("multi\nline ✓");
+        p.color = QStringLiteral("#ff0000");
+        p.services.set(QStringLiteral("docker.service"), true);
+        p.tweaks.swappiness = 50;
+        p.tweaks.gpuPowerLimit = 150;
+        original.profiles.insert(p);
+        original.configPath = dir.filePath(QStringLiteral("test.toml"));
+        QString err;
+        QVERIFY2(saveConfig(original, &err), qPrintable(err));
+
+        Config loaded = loadConfig(original.configPath);
+        QVERIFY2(loaded.loadError.isEmpty(), qPrintable(loaded.loadError));
+        const ProfileConfig* got = loaded.profiles.find(p.name);
+        QVERIFY(got);
+        QCOMPARE(got->color, QStringLiteral("#ff0000"));
+        QCOMPARE(got->description, p.description);
+        QCOMPARE(got->tweaks.swappiness, 50);
+        QCOMPARE(got->tweaks.gpuPowerLimit, std::optional<int>(150));
+        QCOMPARE(got->services.value(QStringLiteral("docker.service")), true);
+        QCOMPARE(loaded.profiles.names(), original.profiles.names());
+        QCOMPARE(loaded.services.size(), original.services.size());
+        QCOMPARE(loaded.processes.size(), original.processes.size());
+        const ProfileConfig* gaming = loaded.profiles.find(QStringLiteral("Gaming"));
+        QCOMPARE(gaming->activationMessage, original.profiles.find(QStringLiteral("Gaming"))->activationMessage);
+        QCOMPARE(gaming->services, original.profiles.find(QStringLiteral("Gaming"))->services);
+        QVERIFY(gaming->builtin);
+    }
+
+    void composeKindInferredFromId()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("c.toml"));
+        writeFile(path, "[[process]]\nid = \"compose-x\"\ngrep = \"x-web\"\nstart_cmd = \"true\"\n"
+                        "[[process]]\nid = \"plain\"\ngrep = \"plain\"\nstart_cmd = \"true\"\n");
+        Config c = loadConfig(path);
+        QCOMPARE(c.processes.size(), 2);
+        QCOMPARE(c.findProcess(QStringLiteral("compose-x"))->kind, QStringLiteral("compose"));
+        QCOMPARE(c.findProcess(QStringLiteral("plain"))->kind, QStringLiteral("process"));
+    }
+
+    // ── Shell / protocol ────────────────────────────────────────────────────
+
+    void shellQuoteMatchesShlex()
+    {
+        QCOMPARE(shellQuote(QString()), QStringLiteral("''"));
+        QCOMPARE(shellQuote(QStringLiteral("avahi-daemon.service")), QStringLiteral("avahi-daemon.service"));
+        QCOMPARE(shellQuote(QStringLiteral("postfix@-.service")), QStringLiteral("postfix@-.service"));
+        QCOMPARE(shellQuote(QStringLiteral("test\\.py")), QStringLiteral("'test\\.py'"));
+        QCOMPARE(shellQuote(QStringLiteral("it's")), QStringLiteral("'it'\"'\"'s'"));
+    }
+
+    void overridesDropWrongTypes()
+    {
+        QStringList notes;
+        QJsonObject o{{QStringLiteral("services"), QJsonObject{{QStringLiteral("a"), true}, {QStringLiteral("b"), 1}}},
+                      {QStringLiteral("swappiness"), QStringLiteral("10; reboot")},
+                      {QStringLiteral("cpu_governor"), QStringLiteral("performance")}};
+        proto::Overrides ov = proto::Overrides::fromJson(o, &notes);
+        QCOMPARE(ov.services.size(), 1);
+        QVERIFY(!ov.swappiness);
+        QCOMPARE(*ov.cpuGovernor, QStringLiteral("performance"));
+        QCOMPARE(notes.size(), 2);
+    }
+
+    // ── Apply script ────────────────────────────────────────────────────────
+
+    void scriptStartsServices()
+    {
+        ApplyRequest r = request();
+        r.servicesToStart << QStringLiteral("docker.service");
+        const QString s = buildApplyScript(r);
+        QVERIFY(s.contains(QStringLiteral("citadel_start_unit docker.service")));
+        QVERIFY(s.contains(QStringLiteral("systemctl start")));
+    }
+
+    void scriptStopsServices()
+    {
+        ApplyRequest r = request();
+        r.servicesToStop << QStringLiteral("docker.service");
+        const QString s = buildApplyScript(r);
+        QVERIFY(s.contains(QStringLiteral("citadel_stop_unit docker.service")));
+        QVERIFY(s.contains(QStringLiteral("systemctl stop")));
+    }
+
+    void scriptWithTweaks()
+    {
+        ApplyRequest r = request();
+        r.account = DesktopAccount{1000, 1000, QStringLiteral("u"), QStringLiteral("/home/u")};
+        r.processesToStart << proc(QStringLiteral("test_proc"), QStringLiteral("test\\.py"), QStringLiteral("python3 test.py"));
+        r.tweaks.swappiness = 10;
+        r.tweaks.thpMode = QStringLiteral("always");
+        const QString s = buildApplyScript(r);
+        QVERIFY(s.contains(QStringLiteral("vm.swappiness=10")));
+        QVERIFY(s.contains(QStringLiteral("transparent_hugepage")));
+        QVERIFY(s.contains(QStringLiteral("bash -c 'python3 test.py'")));
+        // The "already running?" check uses the configured pattern, not the id
+        QVERIFY(s.contains(QStringLiteral("citadel_pids 'test\\.py'")));
+    }
+
+    void correctiveScriptSkipsTuning()
+    {
+        ApplyRequest r = request();
+        r.servicesToStop << QStringLiteral("avahi-daemon.service");
+        r.tweaks.swappiness = 10;
+        r.fullApply = false;
+        const QString s = buildApplyScript(r);
+        QVERIFY(!s.contains(QStringLiteral("CITADEL ORCHESTRATION STARTING")));
+        QVERIFY(!s.contains(QStringLiteral("sysctl")));
+        QVERIFY(s.contains(QStringLiteral("citadel_stop_unit avahi-daemon.service")));
+    }
+
+    void stopHandlesSocketActivation()
+    {
+        ApplyRequest r = request();
+        r.servicesToStop << QStringLiteral("docker.service");
+        const QString s = buildApplyScript(r);
+        QVERIFY(s.contains(QStringLiteral("TriggeredBy")));
+        QVERIFY(s.contains(QStringLiteral("systemctl mask --runtime")));
+        QVERIFY(s.contains(QStringLiteral("systemctl unmask --runtime")));  // the start path lifts it
+    }
+
+    void fullApplyHasNoDestructiveCommands()
+    {
+        for (bool stealth : {false, true}) {
+            ApplyRequest r = request();
+            r.tweaks.gpuPerformance = true;
+            r.tweaks.stealthMode = stealth;
+            r.tweaks.swappiness = 10;
+            const QString s = buildApplyScript(r);
+            for (const char* bad : {"drop_caches", "fstrim", "aa-enforce", "image prune", "apt-get clean",
+                                    "daemon-reload", "modprobe", "zfs snapshot", "zpool scrub", "remount,size",
+                                    "systemctl start tlp"})
+                QVERIFY2(!s.contains(QLatin1String(bad)), bad);
+            QVERIFY(!s.split(u'\n').contains(QStringLiteral("set -e")));
+        }
+    }
+
+    void fullApplyKeepsEveryTuningStep()
+    {
+        ApplyRequest r = request();
+        r.tweaks.gpuPerformance = true;
+        r.tweaks.cpuShielding = true;
+        r.tweaks.stealthMode = true;
+        r.tweaks.clearRamOnExit = true;
+        r.tweaks.cpuGovernor = QStringLiteral("performance");
+        const QString s = buildApplyScript(r);
+        for (const char* step : {"scaling_governor", "energy_performance_preference", "cpuset.cpus", "smp_affinity_list",
+                                 "queue/scheduler", "drop_caches", "vm.dirty_ratio", "pcie_aspm", "power/control",
+                                 "vm.swappiness", "transparent_hugepage/defrag", "ephemeral_browsing",
+                                 "max_user_watches", "power_dpm_force_performance_level", "cloned-mac-address random",
+                                 "--to-ports 9040", "--dport 22", "rfkill block bluetooth", "oom_score_adj",
+                                 "ionice -c 1"})
+            QVERIFY2(s.contains(QLatin1String(step)), step);
+    }
+
+    void usbAutosuspendNotForcedOutsideGaming()
+    {
+        ApplyRequest r = request();
+        r.tweaks.gpuPerformance = false;
+        for (const QString& line : buildApplyScript(r).split(u'\n'))
+            QVERIFY2(!(line.contains(QLatin1String("usb")) && line.contains(QLatin1String("echo auto"))), qPrintable(line));
+    }
+
+    void iptablesRulesDoNotStack()
+    {
+        ApplyRequest r = request();
+        r.tweaks.stealthMode = true;
+        for (const QString& line : buildApplyScript(r).split(u'\n'))
+            if (line.contains(QLatin1String("iptables")) && line.contains(QLatin1String(" -A ")))
+                QVERIFY2(line.contains(QLatin1String(" -C ")), qPrintable(line));
+        r.tweaks.stealthMode = false;
+        QVERIFY(buildApplyScript(r).contains(QStringLiteral("while iptables -t nat -D OUTPUT")));
+    }
+
+    void composeStacksStopBeforeDocker()
+    {
+        ApplyRequest r = request();
+        r.servicesToStop << QStringLiteral("docker.service");
+        r.processesToKill << defaultProcess(QStringLiteral("compose-friday-ai"));
+        const QString s = buildApplyScript(r);
+        QVERIFY(s.indexOf(QStringLiteral("FRIDAY_AI/docker-compose.yml' stop")) >= 0);
+        QVERIFY(s.indexOf(QStringLiteral("FRIDAY_AI/docker-compose.yml' stop"))
+                < s.indexOf(QStringLiteral("citadel_stop_unit docker.service")));
+    }
+
+    void hostProcessesRunAsDesktopUser()
+    {
+        QTemporaryDir shadow;
+        qputenv("CITADEL_USER", qgetenv("USER").isEmpty() ? QByteArray("root") : qgetenv("USER"));
+        qputenv("SHADOW_ROOT", shadow.path().toUtf8());
+        ApplyRequest r = applyRequestForThisHost();
+        qunsetenv("CITADEL_USER");
+        qunsetenv("SHADOW_ROOT");
+        QVERIFY(r.account);
+        r.processesToStart << proc(QStringLiteral("bot"), QStringLiteral("^bot$"), QStringLiteral("python3 -m bot"));
+        r.processesToKill << defaultProcess(QStringLiteral("friday-hands"));
+        r.fullApply = false;
+        const QString s = buildApplyScript(r);
+        const QString prefix = QStringLiteral("setpriv --reuid=%1 --regid=%2 --init-groups --reset-env env")
+                                   .arg(r.account->uid)
+                                   .arg(r.account->gid);
+        QVERIFY(s.contains(QStringLiteral("setsid ") + prefix + u' '));
+        QVERIFY(s.contains(QStringLiteral("XDG_RUNTIME_DIR=/run/user/%1 ").arg(r.account->uid)));
+        QVERIFY(s.contains(QStringLiteral("bash -c 'python3 -m bot'")));
+        QVERIFY(s.contains(QStringLiteral("bash -c 'systemctl --user stop friday-hands.service' || citadel_fail")));
+        // User-owned code is only ever on the user's PYTHONPATH, never root's
+        for (const QString& line : s.split(u'\n'))
+            if (line.contains(shadow.path()))
+                QVERIFY(line.contains(prefix));
+        QVERIFY(!s.contains(QStringLiteral("export PYTHONPATH")));
+    }
+
+    void hostProcessesNeverRunAsRootByDefault()
+    {
+        ApplyRequest r = request();  // no desktop account
+        const ProcessConfig bot = proc(QStringLiteral("bot"), QStringLiteral("^bot$"), QStringLiteral("python3 -m bot"),
+                                       QStringLiteral("pkill bot"));
+        r.processesToStart << bot;
+        r.processesToKill << bot;
+        r.fullApply = false;
+        const QString s = buildApplyScript(r);
+        QVERIFY(!s.contains(QStringLiteral("python3 -m bot")));
+        QVERIFY(!s.contains(QStringLiteral("pkill bot")));
+        QVERIFY(s.contains(QStringLiteral("citadel_fail 'start bot: no desktop user")));
+        QVERIFY(s.contains(QStringLiteral("citadel_fail 'stop bot: no desktop user")));
+    }
+
+    void composeStopSurvivesMissingComposeFile()
+    {
+        ApplyRequest r = request();
+        r.processesToKill << proc(QStringLiteral("compose-x"), QStringLiteral("x-db"),
+                                  QStringLiteral("docker compose -f /gone/x.yml up -d"),
+                                  QStringLiteral("docker compose -f /gone/x.yml stop"), QStringLiteral("compose"));
+        r.fullApply = false;
+        const QString script = buildApplyScript(r);
+        QTemporaryDir dir;
+        const QString log = dir.filePath(QStringLiteral("stopped"));
+        const QString docker = QStringLiteral(
+            "case \"$1\" in\n"
+            "  compose) echo \"open /gone/x.yml: no such file or directory\" >&2; exit 1;;\n"
+            "  ps) echo x-db-1; echo unrelated;;\n"
+            "  stop) shift; echo \"$@\" >> \"$LOG\"; exit \"${STOP_RC:-0}\";;\n"
+            "esac");
+        BashRun ok = runWithFakes(script, {{QStringLiteral("docker"), docker}}, {{QStringLiteral("LOG"), log}});
+        QVERIFY2(ok.code == 0, qPrintable(ok.out + ok.err));
+        QCOMPARE(readTextFile(log).split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts),
+                 QStringList{QStringLiteral("x-db-1")});  // by name, nothing else
+        BashRun bad = runWithFakes(script, {{QStringLiteral("docker"), docker}},
+                                   {{QStringLiteral("LOG"), log}, {QStringLiteral("STOP_RC"), QStringLiteral("1")}});
+        QCOMPARE(bad.code, 1);
+        QVERIFY(bad.err.contains(QStringLiteral("stop compose-x")));
+    }
+
+    void missingKernelFilesAreWrittenQuietly()
+    {
+        static const QRegularExpression leaky(QStringLiteral("echo [^|;]*> *\\S+ 2>/dev/null"));
+        for (bool perf : {false, true}) {
+            ApplyRequest r = request();
+            r.tweaks.gpuPerformance = perf;
+            r.tweaks.cpuShielding = perf;
+            for (const QString& line : buildApplyScript(r).split(u'\n'))
+                if (!line.startsWith(u'#'))
+                    QVERIFY2(!leaky.match(line).hasMatch(), qPrintable(line));
+        }
+        ApplyRequest r = request();
+        const ProcessConfig p = proc(QStringLiteral("p"), QStringLiteral("^nothing-matches-this$"), QString());
+        r.processesToKill << p;
+        r.processesToStart << p;
+        r.fullApply = false;
+        BashRun run = runWithFakes(buildApplyScript(r), {});
+        QVERIFY2(run.code == 0, qPrintable(run.err));
+        QVERIFY(!run.err.contains(QStringLiteral("No such file")));
+    }
+
+    void gpuPowerLimitAppliedOrReset()
+    {
+        ApplyRequest r = request();
+        r.gpu = GpuVendor::Nvidia;
+        r.tweaks.gpuPowerLimit = 150;
+        QVERIFY(buildApplyScript(r).contains(QStringLiteral("nvidia-smi -pl 150 ")));
+        r.fullApply = false;
+        QVERIFY(!buildApplyScript(r).contains(QStringLiteral("nvidia-smi")));
+        r.fullApply = true;
+        r.tweaks.gpuPowerLimit.reset();
+        QVERIFY(buildApplyScript(r).contains(QStringLiteral("power.default_limit")));
+
+        r.gpu = GpuVendor::Amd;
+        r.tweaks.gpuPowerLimit = 150;
+        const QString s = buildApplyScript(r);
+        QVERIFY(s.contains(QStringLiteral("citadel_write 150000000 ")));
+        QVERIFY(!s.contains(QStringLiteral("$((watts")));
+        r.tweaks.gpuPowerLimit.reset();
+        QVERIFY(buildApplyScript(r).contains(QStringLiteral("\"${f}_default\"")));
+    }
+
+    void scriptExitCodeReflectsFailures()
+    {
+        ApplyRequest r = request();
+        r.servicesToStart << QStringLiteral("fake.service");
+        r.fullApply = false;
+        const QString script = buildApplyScript(r);
+        auto fake = [](const char* failOn) {
+            return QStringLiteral("[ \"$1\" = \"%1\" ] && exit 1\nexit 0").arg(QLatin1String(failOn));
+        };
+        BashRun ok = runWithFakes(script, {{QStringLiteral("systemctl"), fake("never")}});
+        QVERIFY2(ok.code == 0, qPrintable(ok.err));
+        QVERIFY(ok.out.contains(QStringLiteral("RECONCILE_SUCCESS")));
+        BashRun bad = runWithFakes(script, {{QStringLiteral("systemctl"), fake("start")}});
+        QCOMPARE(bad.code, 1);
+        QVERIFY(bad.out.contains(QStringLiteral("RECONCILE_FAILED")));
+        QVERIFY(bad.err.contains(QStringLiteral("start fake.service")));
+    }
+
+    // ── Process detection ───────────────────────────────────────────────────
+
+    void composeStackMatchedAgainstContainerNames()
+    {
+        const QStringList containers{QStringLiteral("poi-api-1"), QStringLiteral("friday-webui")};
+        auto anyMatch = [&](const QString& pattern) {
+            for (const QString& c : containers)
+                if (patternMatches(pattern, c))
+                    return true;
+            return false;
+        };
+        QVERIFY(anyMatch(QStringLiteral("poi-api|poi-worker")));
+        QVERIFY(!anyMatch(QStringLiteral("app-plandex")));
+    }
+
+    void findsHostProcessButNotSelf()
+    {
+        const QString marker = QStringLiteral("citadel_test_marker_%1").arg(getpid());
+        QProcess* p = spawnNamed(marker);
+        QVERIFY(ProcessTable::scan().find(marker).contains(static_cast<int>(p->processId())));
+        reap(p);
+        QVERIFY(!ProcessTable::scan().find(QStringLiteral("test_core")).contains(static_cast<int>(getpid())));
+    }
+
+    void containerisedProcessesIgnored()
+    {
+        ProcessTable t;
+        t.addForTest(4242, QStringLiteral("python3 app.py"), true);
+        t.addForTest(4243, QStringLiteral("python3 other.py"), false);
+        QCOMPARE(t.find(QStringLiteral("python")), QList<int>{4243});
+    }
+
+    void hostPatternsMatchOnlyTheirProgram()
+    {
+        QSet<QString> hostIds;
+        for (const auto& p : defaults())
+            if (p.kind == u"process")
+                hostIds.insert(p.id);
+        QCOMPARE(hostIds, QSet<QString>(kHostPrograms.keyBegin(), kHostPrograms.keyEnd()));
+        for (const auto& p : defaults()) {
+            if (p.kind != u"process")
+                continue;
+            QVERIFY2(p.grep.startsWith(u'^'), qPrintable(p.id));
+            for (const QString& cmd : kHostPrograms.value(p.id))
+                QVERIFY2(patternMatches(p.grep, cmd), qPrintable(p.id + QStringLiteral(" should match ") + cmd));
+            QStringList others = kBystanders;
+            others << QStringLiteral("grep -E %1 log").arg(p.grep) << QStringLiteral("bash -c pgrep -f '%1'").arg(p.grep);
+            for (const QString& cmd : others)
+                QVERIFY2(!patternMatches(p.grep, cmd), qPrintable(p.id + QStringLiteral(" must not match ") + cmd));
+        }
+    }
+
+    void killHelperUsesTheSamePatternSemantics()
+    {
+        // The root script's pgrep (POSIX ERE) agrees with ProcessTable (PCRE)
+        const QString pattern = defaultProcess(QStringLiteral("friday-hands")).grep;
+        QProcess* target = spawnNamed(kHostPrograms.value(QStringLiteral("friday-hands")).first());
+        QProcess* bystander = spawnNamed(kBystanders.first());
+        QProcess sh;
+        sh.start(QStringLiteral("bash"), {QStringLiteral("-c"), scriptPrelude() + QStringLiteral("\ncitadel_pids ") + shellQuote(pattern)});
+        sh.waitForFinished(10000);
+        const QStringList pids = QString::fromUtf8(sh.readAllStandardOutput()).split(u'\n', Qt::SkipEmptyParts);
+        const QList<int> ours = ProcessTable::scan().find(pattern);
+        // A real friday-hands may be running on a dev machine and rightly match too
+        QVERIFY(pids.contains(QString::number(target->processId())));
+        QVERIFY(!pids.contains(QString::number(bystander->processId())));
+        QVERIFY(ours.contains(static_cast<int>(target->processId())));
+        QVERIFY(!ours.contains(static_cast<int>(bystander->processId())));
+        reap(target);
+        reap(bystander);
+    }
+};
+
+QTEST_GUILESS_MAIN(TestCore)
+#include "test_core.moc"

@@ -1,42 +1,45 @@
 #!/bin/bash
-# Copy the application into APP_DIR and give it its own Python environment.
+# Build the C++ binaries and install them into APP_DIR.
 #
 #   install_app.sh <source checkout> <app dir>
 #
 # Run as root (install.sh does), everything under APP_DIR ends up root-owned and
 # not group/world-writable: the hub runs this code as root, so the desktop user
-# must not be able to edit it or its dependencies.
+# must not be able to edit it. The build itself runs as the invoking user when
+# started through sudo, so the checkout doesn't fill up with root-owned files.
 set -euo pipefail
 
 SRC="$1"
 APP_DIR="$2"
+BUILD="$SRC/build-release"
 
-mkdir -p "$APP_DIR"
-# Replace the code but keep venv/ (rebuilding it means re-downloading wheels)
-rm -rf "$APP_DIR"/switcher "$APP_DIR"/services "$APP_DIR"/pkg "$APP_DIR"/internal \
-       "$APP_DIR"/main.py "$APP_DIR"/citadel_cli.py "$APP_DIR"/citadel_tray.py "$APP_DIR"/requirements-hub.txt
-cp -r "$SRC/switcher" "$SRC/services" "$APP_DIR/"
-for d in pkg internal; do
-    [ -d "$SRC/$d" ] && cp -r "$SRC/$d" "$APP_DIR/"
+missing=()
+for tool in cmake g++ pkg-config; do
+    command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 done
-cp "$SRC/main.py" "$SRC/requirements-hub.txt" "$APP_DIR/"
-for f in citadel_cli.py citadel_tray.py; do
-    [ -f "$SRC/$f" ] && cp "$SRC/$f" "$APP_DIR/"
-done
-find "$APP_DIR" -path "$APP_DIR/venv" -prune -o -name __pycache__ -prune -exec rm -rf {} +
-
-# System site-packages stay visible so the dashboard can import PyGObject (gi);
-# grpcio/protobuf/psutil come from the venv. The hub runs with `python -I`, so
-# no user site-packages or PYTHON* variables ever reach it.
-if [ ! -x "$APP_DIR/venv/bin/python" ]; then
-    python3 -m venv --system-site-packages "$APP_DIR/venv" || {
-        echo "Could not create a virtualenv. Install python3-venv (apt install python3-venv) and retry." >&2
-        exit 1
-    }
+pkg-config --exists Qt6Widgets Qt6DBus Qt6Network 2>/dev/null || missing+=("Qt 6 development files")
+if [ ${#missing[@]} -gt 0 ]; then
+    echo "Missing build dependencies: ${missing[*]}" >&2
+    echo "On Debian/Ubuntu/Mint: sudo apt install cmake g++ ninja-build pkg-config qt6-base-dev" >&2
+    exit 1
 fi
-# --ignore-installed: the hub's own copies, even if /usr/local already satisfies them
-"$APP_DIR/venv/bin/python" -m pip install --disable-pip-version-check --quiet --no-warn-conflicts --ignore-installed \
-    -r "$APP_DIR/requirements-hub.txt"
+
+as_builder=()
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$(stat -c %U "$SRC")" = "$SUDO_USER" ]; then
+    as_builder=(sudo -u "$SUDO_USER")
+fi
+generator=()
+command -v ninja >/dev/null 2>&1 && generator=(-G Ninja)
+
+"${as_builder[@]}" cmake -S "$SRC" -B "$BUILD" "${generator[@]}" -DCMAKE_BUILD_TYPE=Release \
+    -DCITADEL_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$APP_DIR" >/dev/null
+"${as_builder[@]}" cmake --build "$BUILD" --parallel
+
+# Drop what the Python version installed (code, venv) before installing the binaries
+rm -rf "$APP_DIR"/switcher "$APP_DIR"/services "$APP_DIR"/pkg "$APP_DIR"/internal "$APP_DIR"/venv \
+       "$APP_DIR"/main.py "$APP_DIR"/citadel_cli.py "$APP_DIR"/citadel_tray.py "$APP_DIR"/requirements-hub.txt
+mkdir -p "$APP_DIR"
+cmake --install "$BUILD" --strip >/dev/null
 
 if [ "$(id -u)" -eq 0 ]; then
     chown -R root:root "$APP_DIR"

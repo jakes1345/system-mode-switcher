@@ -5,10 +5,9 @@ After=network.target dbus.service
 [Service]
 Type=simple
 User=root
-# Root-owned install from install.sh: neither the code nor its venv is writable
-# by the desktop user. -I (isolated mode) ignores PYTHON* variables and user
-# site-packages, so only root-owned code (the venv + system packages) is imported.
-ExecStart=/opt/obsidian-citadel/venv/bin/python -I /opt/obsidian-citadel/services/hub/main.py
+# Root-owned install from install.sh: nothing under /opt/obsidian-citadel is
+# writable by the desktop user.
+ExecStart=/opt/obsidian-citadel/bin/citadel-hub
 WorkingDirectory=/opt/obsidian-citadel
 # The desktop user's config — the same file the dashboard saves profiles to.
 # Only profile values are read from it; commands come from the root-owned
