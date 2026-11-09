@@ -235,6 +235,17 @@ else
 fi)BASH")
                  .arg(q(t.cpuGovernor));
 
+    // power-profiles-daemon would otherwise fight the governor/platform_profile written here
+    L << sh(R"BASH(if command -v powerprofilesctl >/dev/null 2>&1 && systemctl is-active -q power-profiles-daemon.service; then
+    want=%1
+    powerprofilesctl set "$want" 2>/dev/null || citadel_warn "power-profiles-daemon rejected '$want'"
+    [ "$(powerprofilesctl get 2>/dev/null)" = "$want" ] || citadel_warn "power-profiles-daemon: wanted $want, got $(powerprofilesctl get 2>/dev/null)"
+fi)BASH")
+                 .arg(q(t.gpuPerformance || t.cpuGovernor == u"performance"
+                            ? QStringLiteral("performance")
+                            : t.cpuGovernor == u"powersave" ? QStringLiteral("power-saver")
+                                                            : QStringLiteral("balanced")));
+
     // Turbo, ACPI platform profile and EPB follow the performance intent
     if (t.gpuPerformance || t.cpuGovernor == u"performance")
         L << sh(R"BASH(echo "CPU_BOOST: turbo on, ACPI platform_profile=performance, EPB=performance"
