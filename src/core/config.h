@@ -54,6 +54,7 @@ struct TweakConfig {
     bool stealthMode = false;
     bool gamingAudio = false;
     bool cpuShielding = false;
+    QString shieldCpus;   // e.g. "10-11"; empty = auto-detect from topology
     bool clearRamOnExit = false;
     int dirtyRatio = 20;
     int dirtyBackgroundRatio = 10;

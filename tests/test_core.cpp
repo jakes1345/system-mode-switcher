@@ -377,7 +377,7 @@ private slots:
                                  "vm.swappiness", "transparent_hugepage/defrag", "ephemeral_browsing",
                                  "max_user_watches", "power_dpm_force_performance_level", "cloned-mac-address random",
                                  "--to-ports 9040", "--dport 22", "rfkill block bluetooth", "oom_score_adj",
-                                 "ionice -c 1"})
+                                 "ionice -c 2"})
             QVERIFY2(s.contains(QLatin1String(step)), step);
     }
 
@@ -515,7 +515,7 @@ private slots:
         r.gpu = GpuVendor::Amd;
         r.tweaks.gpuPowerLimit = 150;
         const QString s = buildApplyScript(r);
-        QVERIFY(s.contains(QStringLiteral("citadel_write 150000000 ")));
+        QVERIFY(s.contains(QStringLiteral("want=150000000")));
         QVERIFY(!s.contains(QStringLiteral("$((watts")));
         r.tweaks.gpuPowerLimit.reset();
         QVERIFY(buildApplyScript(r).contains(QStringLiteral("\"${f}_default\"")));

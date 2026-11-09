@@ -536,6 +536,7 @@ Config loadConfig(const QString& pathIn)
             tw.stealthMode = boolField(t, "stealth_mode", false);
             tw.gamingAudio = boolField(t, "gaming_audio", false);
             tw.cpuShielding = boolField(t, "cpu_shielding", false);
+            tw.shieldCpus = textField(t, "shield_cpus", QString());
             tw.clearRamOnExit = boolField(t, "clear_ram_on_exit", false);
             tw.dirtyRatio = intField(t, "dirty_ratio", 20);
             tw.dirtyBackgroundRatio = intField(t, "dirty_background_ratio", 10);
@@ -633,8 +634,10 @@ bool saveConfig(const Config& config, QString* error)
         lines << QStringLiteral("thp_mode = ") + q(t.thpMode)
               << QStringLiteral("stealth_mode = ") + b(t.stealthMode)
               << QStringLiteral("gaming_audio = ") + b(t.gamingAudio)
-              << QStringLiteral("cpu_shielding = ") + b(t.cpuShielding)
-              << QStringLiteral("clear_ram_on_exit = ") + b(t.clearRamOnExit)
+              << QStringLiteral("cpu_shielding = ") + b(t.cpuShielding);
+        if (!t.shieldCpus.isEmpty())
+            lines << QStringLiteral("shield_cpus = ") + q(t.shieldCpus);
+        lines << QStringLiteral("clear_ram_on_exit = ") + b(t.clearRamOnExit)
               << QStringLiteral("dirty_ratio = %1").arg(t.dirtyRatio)
               << QStringLiteral("dirty_background_ratio = %1").arg(t.dirtyBackgroundRatio) << QString();
     }

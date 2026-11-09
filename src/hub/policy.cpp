@@ -1,6 +1,7 @@
 #include "policy.h"
 
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <sys/stat.h>
 
 namespace citadel::policy {
@@ -57,6 +58,8 @@ TweakConfig sanitizeTweaks(const TweakConfig& t)
     c.thpMode = kValidThp.contains(t.thpMode) ? t.thpMode : d.thpMode;
     c.dirtyRatio = intIn(t.dirtyRatio, 0, 100, d.dirtyRatio);
     c.dirtyBackgroundRatio = intIn(t.dirtyBackgroundRatio, 0, 100, d.dirtyBackgroundRatio);
+    static const QRegularExpression cpuList(QStringLiteral("^[0-9]{1,4}(-[0-9]{1,4})?(,[0-9]{1,4}(-[0-9]{1,4})?){0,63}$"));
+    c.shieldCpus = cpuList.match(t.shieldCpus).hasMatch() ? t.shieldCpus : QString();
     return c;
 }
 
@@ -83,6 +86,18 @@ ProfileConfig sanitizeProfile(const ProfileConfig& profile, const Config& config
             notes->append(QStringLiteral("ignored invalid cpu_governor '%1'").arg(profile.tweaks.cpuGovernor));
         if (clean.tweaks.thpMode != profile.tweaks.thpMode)
             notes->append(QStringLiteral("ignored invalid thp_mode '%1'").arg(profile.tweaks.thpMode));
+        if (clean.tweaks.swappiness != profile.tweaks.swappiness)
+            notes->append(QStringLiteral("ignored out-of-range swappiness %1").arg(profile.tweaks.swappiness));
+        if (clean.tweaks.dirtyRatio != profile.tweaks.dirtyRatio)
+            notes->append(QStringLiteral("ignored out-of-range dirty_ratio %1").arg(profile.tweaks.dirtyRatio));
+        if (clean.tweaks.dirtyBackgroundRatio != profile.tweaks.dirtyBackgroundRatio)
+            notes->append(QStringLiteral("ignored out-of-range dirty_background_ratio %1").arg(profile.tweaks.dirtyBackgroundRatio));
+        if (clean.tweaks.gpuPowerLimit != profile.tweaks.gpuPowerLimit && profile.tweaks.gpuPowerLimit)
+            notes->append(QStringLiteral("ignored out-of-range gpu_power_limit %1").arg(*profile.tweaks.gpuPowerLimit));
+        if (clean.tweaks.shieldCpus != profile.tweaks.shieldCpus)
+            notes->append(QStringLiteral("ignored invalid shield_cpus '%1'").arg(profile.tweaks.shieldCpus));
+        if (clean.tweaks.dirtyBackgroundRatio >= clean.tweaks.dirtyRatio && clean.tweaks.dirtyRatio > 0)
+            notes->append(QStringLiteral("dirty_background_ratio >= dirty_ratio; the kernel will use half of dirty_ratio"));
     }
     return clean;
 }
@@ -94,14 +109,16 @@ Config loadHubConfig(const QString& userPath, const QString& systemPath, QString
     QString systemSrc = QStringLiteral("/nonexistent/obsidian-citadel.toml");
     if (QFileInfo::exists(systemPath)) {
         QString reason = untrustedReason(systemPath, trustedUids);
-        if (!reason.isEmpty())
-            notes->append(QStringLiteral("refusing system config %1: %2; using built-in services/processes")
-                              .arg(systemPath, reason));
+        if (!reason.isEmpty()) {
+            if (notes)
+                notes->append(QStringLiteral("refusing system config %1: %2; using built-in services/processes")
+                                  .arg(systemPath, reason));
+        }
         else
             systemSrc = systemPath;
     }
     Config system = loadConfig(systemSrc);
-    if (!system.loadError.isEmpty())
+    if (!system.loadError.isEmpty() && notes)
         notes->append(system.loadError);
 
     Config user = loadConfig(userPath);
@@ -113,8 +130,9 @@ Config loadHubConfig(const QString& userPath, const QString& systemPath, QString
     for (const auto& prof : user.profiles.all()) {
         QStringList profNotes;
         config.profiles.insert(sanitizeProfile(prof, config, &profNotes));
-        for (const QString& n : profNotes)
-            notes->append(QStringLiteral("profile '%1': %2").arg(prof.name, n));
+        if (notes)
+            for (const QString& n : profNotes)
+                notes->append(QStringLiteral("profile '%1': %2").arg(prof.name, n));
     }
     return config;
 }
@@ -124,7 +142,7 @@ std::optional<ProfileConfig> resolveProfile(const Config& config, const QString&
 {
     const ProfileConfig* base = config.profiles.find(name);
     if (!base && !overrides) {
-        notes->append(QStringLiteral("Unknown profile '%1' (config: %2)").arg(name, config.configPath));
+        if (notes) notes->append(QStringLiteral("Unknown profile '%1' (config: %2)").arg(name, config.configPath));
         return std::nullopt;
     }
     ProfileConfig profile;
@@ -148,13 +166,13 @@ std::optional<ProfileConfig> resolveProfile(const Config& config, const QString&
         if (ov.cpuGovernor) {
             if (kValidGovernors.contains(*ov.cpuGovernor))
                 t.cpuGovernor = *ov.cpuGovernor;
-            else
+            else if (notes)
                 notes->append(QStringLiteral("ignored invalid cpu_governor '%1'").arg(*ov.cpuGovernor));
         }
         if (ov.thpMode) {
             if (kValidThp.contains(*ov.thpMode))
                 t.thpMode = *ov.thpMode;
-            else
+            else if (notes)
                 notes->append(QStringLiteral("ignored invalid thp_mode '%1'").arg(*ov.thpMode));
         }
     }

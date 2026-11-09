@@ -61,12 +61,13 @@ private:
     void updateSampler();
     static void send(QLocalSocket* sock, const QJsonObject& msg);
     bool peerAllowed(QLocalSocket* sock) const;
-    std::optional<qint64> configMtime() const;
+    static std::optional<qint64> mtimeOf(const QString& path);
 
     QString m_configPath;
     QString m_systemConfigPath;
     Config m_config;
     std::optional<qint64> m_configMtime;
+    std::optional<qint64> m_systemMtime;
     Reconciler* m_reconciler;
     QLocalServer m_server;
     std::optional<uint> m_ownerUid;

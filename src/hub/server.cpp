@@ -35,10 +35,16 @@ HubServer::HubServer(const QString& configPath, const QString& systemConfigPath,
     // becomes a root command comes from the root-owned system config — see policy.h
     QStringList notes;
     m_config = policy::loadHubConfig(m_configPath, m_systemConfigPath, &notes);
-    m_configMtime = configMtime();
+    m_configMtime = mtimeOf(m_configPath);
+    m_systemMtime = mtimeOf(m_systemConfigPath);
     for (const QString& n : notes)
         log::warn(QStringLiteral("Hub"), n);
-    log::info(QStringLiteral("Hub"), QStringLiteral("Loaded profiles from %1").arg(m_configPath));
+    if (!m_config.loadError.isEmpty())
+        log::error(QStringLiteral("Hub"), QStringLiteral("Config error, using built-in defaults: %1").arg(m_config.loadError));
+    else if (!QFileInfo::exists(m_configPath))
+        log::warn(QStringLiteral("Hub"), QStringLiteral("Using built-in default profiles (%1 not found)").arg(m_configPath));
+    else
+        log::info(QStringLiteral("Hub"), QStringLiteral("Loaded profiles from %1").arg(m_configPath));
 
     m_clock.start();
     connect(&m_server, &QLocalServer::newConnection, this, &HubServer::onNewConnection);
@@ -50,6 +56,7 @@ HubServer::~HubServer()
     // Client sockets are children of m_server and emit disconnected() while it
     // is destroyed — after m_clients is gone. Detach them first.
     m_sampleTimer.stop();
+    QThreadPool::globalInstance()->waitForDone(8000);  // get_state tasks post back to us
     for (QLocalSocket* sock : m_clients.keys()) {
         sock->disconnect(this);
         sock->abort();
@@ -58,19 +65,23 @@ HubServer::~HubServer()
     m_server.close();
 }
 
-std::optional<qint64> HubServer::configMtime() const
+std::optional<qint64> HubServer::mtimeOf(const QString& path)
 {
     struct stat st {};
-    if (::stat(QFile::encodeName(m_configPath).constData(), &st) != 0)
+    if (::stat(QFile::encodeName(path).constData(), &st) != 0)
         return std::nullopt;
     return qint64(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
 }
 
 void HubServer::reloadConfigIfChanged()
 {
-    const std::optional<qint64> mtime = configMtime();
-    if (mtime == m_configMtime)
+    const std::optional<qint64> mtime = mtimeOf(m_configPath);
+    const std::optional<qint64> sysMtime = mtimeOf(m_systemConfigPath);
+    if (mtime == m_configMtime && sysMtime == m_systemMtime)
         return;
+    if (!mtime && m_configMtime)
+        log::warn(QStringLiteral("Hub"),
+                  QStringLiteral("Config file %1 was removed; using built-in default profiles").arg(m_configPath));
     QStringList notes;
     Config fresh = policy::loadHubConfig(m_configPath, m_systemConfigPath, &notes);
     if (!fresh.loadError.isEmpty()) {
@@ -81,6 +92,7 @@ void HubServer::reloadConfigIfChanged()
         log::warn(QStringLiteral("Hub"), n);
     m_config = fresh;
     m_configMtime = mtime;
+    m_systemMtime = sysMtime;
     Reconciler* rec = m_reconciler;
     QMetaObject::invokeMethod(rec, [rec, fresh] { rec->adoptConfig(fresh); }, Qt::QueuedConnection);
     log::info(QStringLiteral("Hub"), QStringLiteral("Reloaded profiles from %1").arg(m_configPath));
@@ -108,8 +120,16 @@ bool HubServer::listen(const QString& path, std::optional<uint> ownerUid, QStrin
     m_ownerUid = ownerUid;
     QDir().mkpath(QFileInfo(path).absolutePath());
     struct stat st {};
-    if (::lstat(QFile::encodeName(path).constData(), &st) == 0 && S_ISSOCK(st.st_mode))
+    if (::lstat(QFile::encodeName(path).constData(), &st) == 0 && S_ISSOCK(st.st_mode)) {
+        QLocalSocket probe;
+        probe.connectToServer(path);
+        if (probe.waitForConnected(200)) {
+            probe.abort();
+            *error = QStringLiteral("another hub is already listening on %1").arg(path);
+            return false;
+        }
         QFile::remove(path);  // stale socket from a previous run
+    }
 
     const mode_t old = ::umask(0177);  // born 0600: no window where others can connect
     const bool ok = m_server.listen(path);
@@ -121,9 +141,14 @@ bool HubServer::listen(const QString& path, std::optional<uint> ownerUid, QStrin
     const QByteArray p = QFile::encodeName(path);
     if (ownerUid && geteuid() == 0 && ::chown(p.constData(), *ownerUid, static_cast<gid_t>(-1)) != 0) {
         *error = QStringLiteral("cannot chown %1").arg(path);
+        m_server.close();
         return false;
     }
-    ::chmod(p.constData(), 0600);
+    if (::chmod(p.constData(), 0600) != 0) {
+        *error = QStringLiteral("cannot chmod %1").arg(path);
+        m_server.close();
+        return false;
+    }
     return true;
 }
 
@@ -158,8 +183,15 @@ void HubServer::onNewConnection()
 
 void HubServer::send(QLocalSocket* sock, const QJsonObject& msg)
 {
-    if (sock && sock->state() == QLocalSocket::ConnectedState)
-        sock->write(proto::encodeLine(msg));
+    if (!sock || sock->state() != QLocalSocket::ConnectedState)
+        return;
+    if (sock->bytesToWrite() > kMaxPendingWrite) {
+        sock->disconnectFromServer();  // client not reading its replies
+        return;
+    }
+    const QByteArray line = proto::encodeLine(msg);
+    if (sock->write(line) != line.size())
+        sock->disconnectFromServer();
 }
 
 void HubServer::onReadyRead(QLocalSocket* sock)
@@ -270,12 +302,14 @@ void HubServer::handleGetState(QLocalSocket* sock, int id, const QJsonObject& pa
     for (const auto& [name, on] : desired->services.items())
         names << name;
     QPointer<QLocalSocket> guard(sock);
-    QThreadPool::globalInstance()->start([this, names, state, guard, id]() mutable {
+    QPointer<HubServer> self(this);
+    QThreadPool::globalInstance()->start([self, names, state, guard, id]() mutable {
         const QHash<QString, UnitState> units = queryUnits(names);
         for (const QString& n : names)
             state.activeServices.set(n, units.value(n).installed() && units.value(n).active());
-        QMetaObject::invokeMethod(this, [guard, id, state] { send(guard, proto::okReply(id, state.toJson())); },
-                                  Qt::QueuedConnection);
+        if (self)
+            QMetaObject::invokeMethod(self, [guard, id, state] { send(guard, proto::okReply(id, state.toJson())); },
+                                      Qt::QueuedConnection);
     });
 }
 
@@ -285,6 +319,9 @@ void HubServer::handleStream(QLocalSocket* sock, int id, const QJsonObject& para
     if (interval <= 0)
         interval = 1000;
     interval = qBound(250, interval, 60000);
+    m_subscribers.erase(std::remove_if(m_subscribers.begin(), m_subscribers.end(),
+                                       [sock](const Subscriber& s) { return s.sock == sock; }),
+                        m_subscribers.end());
     m_subscribers.append(Subscriber{sock, id, interval, -1});
     updateSampler();
 }
@@ -314,21 +351,25 @@ void HubServer::onSampleTick()
     const proto::TelemetryPulse pulse = m_sampler.sample();
     const QJsonObject json = pulse.toJson();
     const qint64 now = m_clock.elapsed();
-    bool dropped = false;
+    // abort() emits disconnected() synchronously and that handler edits
+    // m_subscribers, so never abort while iterating it
+    QList<QPointer<QLocalSocket>> victims;
     for (Subscriber& s : m_subscribers) {
         if (!s.sock)
             continue;
         if (s.lastSentMs >= 0 && now - s.lastSentMs < s.intervalMs - 50)
             continue;
         if (s.sock->bytesToWrite() > kMaxPendingWrite) {
-            s.sock->abort();  // not reading: stop buffering for it
-            dropped = true;
+            victims << s.sock;  // not reading: stop buffering for it
             continue;
         }
         send(s.sock, proto::okReply(s.id, json));
         s.lastSentMs = now;
     }
-    if (dropped)
+    for (const QPointer<QLocalSocket>& v : std::as_const(victims))
+        if (v)
+            v->abort();
+    if (!victims.isEmpty())
         updateSampler();
 }
 

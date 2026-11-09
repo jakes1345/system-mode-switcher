@@ -4,6 +4,7 @@
 #include "core/probes.h"
 
 #include <QMutexLocker>
+#include <QThread>
 #include <algorithm>
 
 namespace citadel {
@@ -94,6 +95,7 @@ QString Reconciler::buildScript(const ProfileConfig& profile, const DriftPlan& p
 
 ApplyResult Reconciler::setProfile(const ProfileConfig& profile, const Config& config)
 {
+    Q_ASSERT(QThread::currentThread() == thread());
     {
         QMutexLocker lock(&m_mutex);
         m_config = config;
@@ -112,7 +114,7 @@ ApplyResult Reconciler::setProfile(const ProfileConfig& profile, const Config& c
         log::info(QStringLiteral("Reconciler"), QStringLiteral("Profile '%1' applied.").arg(profile.name));
     else
         log::error(QStringLiteral("Reconciler"),
-                   QStringLiteral("Profile '%1' apply failed: %2").arg(profile.name, r.output));
+                   QStringLiteral("Profile '%1' apply failed (services/processes still enforced): %2").arg(profile.name, r.output));
     if (m_timer)
         m_timer->start();  // next drift pass a full interval after the apply
     return r;
@@ -120,6 +122,7 @@ ApplyResult Reconciler::setProfile(const ProfileConfig& profile, const Config& c
 
 void Reconciler::reconcile()
 {
+    Q_ASSERT(QThread::currentThread() == thread());
     std::optional<ProfileConfig> profile = desired();
     if (!profile)
         return;  // no profile set yet: wait for an explicit set_profile
@@ -136,6 +139,7 @@ void Reconciler::reconcile()
     QSet<QString> gaveUpNow;
     {
         QMutexLocker lock(&m_mutex);
+        m_gaveUp.intersect(drifting);  // converged items get a fresh budget
         for (const QString& key : sorted) {
             if (m_gaveUp.contains(key))
                 continue;

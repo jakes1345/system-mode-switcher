@@ -4,7 +4,9 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QTemporaryFile>
 #include <pwd.h>
 #include <unistd.h>
@@ -19,10 +21,77 @@ const char* const kPrelude = R"BASH(
 CITADEL_FAILURES=0
 citadel_fail() { echo "FAILED: $*" >&2; CITADEL_FAILURES=$((CITADEL_FAILURES + 1)); }
 
-# Write a value to a kernel/cgroup file that may not exist here, quietly.
+CITADEL_WARNINGS=0
+citadel_warn() { echo "WARNING: $*" >&2; CITADEL_WARNINGS=$((CITADEL_WARNINGS + 1)); }
+
+# Values the user had before Citadel changed them, kept for this boot only
+CITADEL_STATE=/run/citadel/prev-state
+mkdir -p -m 0700 "$CITADEL_STATE" 2>/dev/null || true
+
+# Write a value to a kernel/cgroup file.
+# 0 = written, 1 = the kernel rejected it, 2 = file absent (not applicable here)
 # (`echo v > f 2>/dev/null` still prints the error: the redirect to f fails
-# before stderr points at /dev/null.)
-citadel_write() { { echo "$1" > "$2"; } 2>/dev/null; }
+# before stderr points at /dev/null, hence the braces.)
+citadel_write() {
+    [ -e "$2" ] || return 2
+    { printf '%s\n' "$1" > "$2"; } 2>/dev/null || return 1
+}
+# Current value; for "a [b] c" choice files, the bracketed choice
+citadel_cur() {
+    local v
+    v=$(cat "$1" 2>/dev/null) || return 1
+    case "$v" in *\[*\]*) v=${v#*\[}; v=${v%%\]*} ;; esac
+    printf '%s' "$v"
+}
+# Does choice file $1 ("a [b] c" or "a b c") offer $2?
+citadel_offers() { case " $(tr -d '[]' < "$1" 2>/dev/null) " in *" $2 "*) return 0 ;; esac; return 1; }
+# Write, then read back. 2 = absent (silent), 1 = mismatch (warned), 0 = applied
+citadel_set() {
+    citadel_write "$1" "$2"
+    local rc=$? cur
+    [ "$rc" -eq 2 ] && return 2
+    cur=$(citadel_cur "$2")
+    [ "$cur" = "$1" ] && return 0
+    citadel_warn "${3:-$2}: wanted '$1', kernel kept '$cur'"
+    return 1
+}
+citadel_statefile() { printf '%s/%s' "$CITADEL_STATE" "$(printf '%s' "$1" | tr '/' '_')"; }
+# Remember a file's value once, before the first change
+citadel_save() {
+    [ -d "$CITADEL_STATE" ] || return 0
+    local s; s=$(citadel_statefile "$1")
+    [ -e "$s" ] || [ ! -r "$1" ] || citadel_cur "$1" > "$s"
+}
+# Put a saved value back; no-op when nothing was saved
+citadel_restore() {
+    local s; s=$(citadel_statefile "$1")
+    [ -r "$s" ] || return 0
+    citadel_write "$(cat "$s")" "$1" || citadel_warn "could not restore $1"
+    rm -f "$s"
+}
+# "0-3,8" -> "0 1 2 3 8"
+citadel_expand() {
+    local part a b i out=""
+    for part in ${1//,/ }; do
+        a=${part%-*}; b=${part#*-}
+        for ((i = a; i <= b; i++)); do out="$out $i"; done
+    done
+    echo $out
+}
+# Running game processes: Steam/Proton/Wine/gamescope by exact name, plus anything
+# carrying a Steam app id in its environment. Never this script or its parent,
+# never container processes.
+citadel_game_pids() {
+    {
+        pgrep -x 'steam|steamwebhelper|reaper|pressure-vessel-wrap|gamescope|gamescope-wl|wineserver|wine64-preload|wine-preload'
+        for p in /proc/[0-9]*; do
+            tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qE '^(SteamAppId|SteamGameId|STEAM_COMPAT_APP_ID)=[1-9]' && echo "${p#/proc/}"
+        done
+    } | sort -un | while read -r pid; do
+        { [ "$pid" = "$$" ] || [ "$pid" = "$PPID" ]; } && continue
+        grep -qsE 'docker|containerd|libpod' "/proc/$pid/cgroup" || echo "$pid"
+    done
+}
 
 # pgrep -f minus processes living inside containers (Docker restarts those).
 citadel_pids() {
@@ -74,157 +143,442 @@ QString asUserPrefix(const ApplyRequest& req)
         .arg(env.join(u' '));
 }
 
+QString sh(const char* bash) { return QString::fromUtf8(bash); }
+
 // GPU power limit in watts, or the card's default when unset. A requested
 // limit that can't be set counts as a failure.
 QString gpuPowerLimitStep(GpuVendor gpu, std::optional<int> watts)
 {
     if (gpu == GpuVendor::Nvidia) {
         if (watts && *watts > 0)
-            return QStringLiteral("nvidia-smi -pl %1 >/dev/null || citadel_fail 'GPU power limit %1 W'").arg(*watts);
-        return QStringLiteral(
-            "nvidia-smi --query-gpu=index,power.default_limit --format=csv,noheader,nounits 2>/dev/null"
-            " | while IFS=', ' read -r i w; do nvidia-smi -i \"$i\" -pl \"${w%.*}\" >/dev/null 2>&1; done");
+            return sh(R"BASH(nvidia-smi -pl %1 >/dev/null || citadel_fail 'GPU power limit %1 W'
+cur=$(nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits 2>/dev/null | head -n1)
+[ "${cur%.*}" = %1 ] || citadel_warn "GPU power limit: driver reports ${cur:-nothing} W, wanted %1 W")BASH")
+                .arg(*watts);
+        return sh(R"BASH(while IFS=', ' read -r i w; do
+    nvidia-smi -i "$i" -pl "${w%.*}" >/dev/null 2>&1 || citadel_warn "GPU $i: could not restore default power limit"
+done < <(nvidia-smi --query-gpu=index,power.default_limit --format=csv,noheader,nounits 2>/dev/null))BASH");
     }
     if (gpu == GpuVendor::Amd) {
-        const QString caps = QStringLiteral("/sys/class/drm/card*/device/hwmon/hwmon*/power1_cap");  // microwatts
         if (watts && *watts > 0)
-            return QStringLiteral("for f in %1; do citadel_write %2 \"$f\" || citadel_fail 'GPU power limit %3 W'; done")
-                .arg(caps)
+            return sh(R"BASH(for card in /sys/class/drm/card[0-9]*; do
+    case "${card##*/}" in *-*) continue ;; esac
+    [ "$(cat "$card/device/vendor" 2>/dev/null)" = 0x1002 ] || continue
+    for f in "$card"/device/hwmon/hwmon*/power1_cap; do
+        [ -e "$f" ] || continue
+        want=%1
+        max=$(cat "${f}_max" 2>/dev/null); min=$(cat "${f}_min" 2>/dev/null)
+        if [ -n "$max" ] && [ "$want" -gt "$max" ]; then citadel_warn "GPU power limit %2 W above card max $((max / 1000000)) W; clamping"; want=$max; fi
+        if [ -n "$min" ] && [ "$want" -lt "$min" ]; then citadel_warn "GPU power limit %2 W below card min $((min / 1000000)) W; clamping"; want=$min; fi
+        citadel_write "$want" "$f" || citadel_fail 'GPU power limit %2 W'
+        [ "$(cat "$f" 2>/dev/null)" = "$want" ] || citadel_fail "GPU power limit: ${card##*/} reports $(cat "$f" 2>/dev/null) uW, wanted $want"
+    done
+done)BASH")
                 .arg(qint64(*watts) * 1000000)
                 .arg(*watts);
-        return QStringLiteral("for f in %1; do [ -r \"${f}_default\" ] && citadel_write \"$(cat \"${f}_default\")\" \"$f\"; done")
-            .arg(caps);
+        return sh(R"BASH(for card in /sys/class/drm/card[0-9]*; do
+    case "${card##*/}" in *-*) continue ;; esac
+    [ "$(cat "$card/device/vendor" 2>/dev/null)" = 0x1002 ] || continue
+    for f in "$card"/device/hwmon/hwmon*/power1_cap; do
+        [ -r "${f}_default" ] || continue
+        citadel_write "$(cat "${f}_default")" "$f" || citadel_warn "${card##*/}: could not restore default power cap"
+    done
+done)BASH");
     }
     return {};
 }
 
 // Kernel/hardware tuning of a full apply. Values are interpolated into a root
 // script, so the hub sanitizes them first (governor/THP from fixed sets, ints).
+// Every change saves what the user had so the leave branch can put it back.
 void appendTuning(QStringList& L, const TweakConfig& t)
 {
     // CPU frequency governor and energy/performance preference
-    if (!t.cpuGovernor.isEmpty()) {
-        const QString gov = t.cpuGovernor;
-        const QString epp = gov == u"performance" ? QStringLiteral("performance")
-                          : gov == u"schedutil"   ? QStringLiteral("balance_performance")
-                                                  : QStringLiteral("power");
-        L << QStringLiteral("echo \"CPU_GOVERNOR: Applying %1 to all logical CPUs...\"").arg(gov.toUpper())
-          << QStringLiteral("for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do")
-          << QStringLiteral("    citadel_write %1 \"$f\" || true").arg(gov) << QStringLiteral("done")
-          << QStringLiteral("for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do")
-          << QStringLiteral("    citadel_write %1 \"$f\" || true").arg(epp) << QStringLiteral("done")
-          << QStringLiteral("echo \"CPU_GOVERNOR: Done — governor=%1, epp=%2\"").arg(gov, epp);
-    }
+    if (!t.cpuGovernor.isEmpty())
+        L << sh(R"BASH(req=%1
+gov=$req
+cpu0=/sys/devices/system/cpu/cpu0/cpufreq
+drv=$(cat "$cpu0/scaling_driver" 2>/dev/null)
+avail=$(cat "$cpu0/scaling_available_governors" 2>/dev/null)
+case "$gov" in
+    performance) epp=performance ;;
+    schedutil|ondemand) epp=balance_performance ;;
+    conservative) epp=balance_power ;;
+    *) epp=power ;;
+esac
+if [ -z "$avail" ]; then
+    echo "CPU_GOVERNOR: no cpufreq on this host; skipped"
+else
+    case " $avail " in
+        *" $gov "*) ;;
+        *) [ "$gov" = performance ] || gov=powersave
+           echo "CPU_GOVERNOR: '$req' not offered by $drv ($avail); using '$gov' with EPP '$epp'" ;;
+    esac
+    echo "CPU_GOVERNOR: Applying $gov to all logical CPUs..."
+    for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do citadel_write "$gov" "$f" || true; done
+    bad=0
+    for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
+        [ "$(cat "$f" 2>/dev/null)" = "$gov" ] || bad=$((bad + 1))
+    done
+    [ "$bad" -eq 0 ] || citadel_fail "CPU governor $gov not applied on $bad CPU(s)"
+    # Under 'performance' active-mode pstate pins EPP to performance; it is only settable under powersave
+    eppf=$cpu0/energy_performance_preference
+    if [ -e "$eppf" ] && [ "$gov" != performance ]; then
+        if citadel_offers "$cpu0/energy_performance_available_preferences" "$epp"; then
+            for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/energy_performance_preference; do citadel_write "$epp" "$f" || true; done
+            [ "$(cat "$eppf" 2>/dev/null)" = "$epp" ] || citadel_fail "EPP $epp not applied (current: $(cat "$eppf" 2>/dev/null))"
+        else
+            citadel_warn "EPP '$epp' not offered by $drv ($(cat "$cpu0/energy_performance_available_preferences" 2>/dev/null))"
+        fi
+    fi
+    echo "CPU_GOVERNOR: Done — governor=$(cat "$cpu0/scaling_governor" 2>/dev/null), epp=$(cat "$eppf" 2>/dev/null || echo n/a)"
+fi)BASH")
+                 .arg(q(t.cpuGovernor));
 
-    // CPU shielding: keep system tasks off the last two CPUs, or undo it
-    if (t.cpuShielding) {
-        L << QStringLiteral("echo \"CPU_SHIELDING: Dynamically calculating CPU topology...\"")
-          << QStringLiteral("total_cpus=$(nproc 2>/dev/null || echo 4)")
-          << QStringLiteral("if [ \"$total_cpus\" -gt 4 ]; then")
-          << QStringLiteral("    sys_max=$((total_cpus - 3))") << QStringLiteral("    game_min=$((total_cpus - 2))")
-          << QStringLiteral("    game_max=$((total_cpus - 1))")
-          << QStringLiteral("    citadel_write \"0-$sys_max\" /sys/fs/cgroup/system.slice/cpuset.cpus || true")
-          << QStringLiteral("    citadel_write \"0-$sys_max\" /sys/fs/cgroup/user.slice/cpuset.cpus || true")
-          << QStringLiteral("    for f in /proc/irq/*/smp_affinity_list; do citadel_write \"0-$sys_max\" \"$f\" || true; done")
-          << QStringLiteral("    echo \"CPU_SHIELDING: Isolated game CPUs $game_min-$game_max. System tasks on 0-$sys_max.\"")
-          << QStringLiteral("fi");
-    } else {
-        // Empty cpuset.cpus means "inherit all CPUs from parent"
-        L << QStringLiteral("citadel_write \"\" /sys/fs/cgroup/system.slice/cpuset.cpus || true")
-          << QStringLiteral("citadel_write \"\" /sys/fs/cgroup/user.slice/cpuset.cpus || true")
-          << QStringLiteral("all_cpus=\"0-$(( $(nproc 2>/dev/null || echo 1) - 1 ))\"")
-          << QStringLiteral("for f in /proc/irq/*/smp_affinity_list; do citadel_write \"$all_cpus\" \"$f\" || true; done");
-    }
-
-    // NVMe I/O scheduler
-    if (t.gpuPerformance)
-        L << QStringLiteral("echo \"NVMe Scheduler: none (Gaming — zero overhead)\"")
-          << QStringLiteral("for d in /sys/block/nvme*n*/queue/scheduler; do citadel_write none \"$d\" || true; done");
+    // Turbo, ACPI platform profile and EPB follow the performance intent
+    if (t.gpuPerformance || t.cpuGovernor == u"performance")
+        L << sh(R"BASH(echo "CPU_BOOST: turbo on, ACPI platform_profile=performance, EPB=performance"
+f=/sys/devices/system/cpu/intel_pstate/no_turbo
+citadel_save "$f"; citadel_set 0 "$f" "intel_pstate no_turbo"
+f=/sys/devices/system/cpu/cpufreq/boost
+citadel_save "$f"; citadel_set 1 "$f" "cpufreq boost"
+f=/sys/firmware/acpi/platform_profile
+if citadel_offers /sys/firmware/acpi/platform_profile_choices performance; then
+    citadel_save "$f"; citadel_set performance "$f" "ACPI platform_profile"
+fi
+for f in /sys/devices/system/cpu/cpu[0-9]*/power/energy_perf_bias; do
+    [ -e "$f" ] || continue
+    citadel_save "$f"; citadel_write 0 "$f" || true
+done
+f=/sys/devices/system/cpu/cpu0/power/energy_perf_bias
+[ ! -e "$f" ] || [ "$(cat "$f")" = 0 ] || citadel_warn "EPB not applied (current: $(cat "$f"))")BASH");
     else
-        L << QStringLiteral("echo \"NVMe Scheduler: mq-deadline (Default)\"")
-          << QStringLiteral("for d in /sys/block/nvme*n*/queue/scheduler; do citadel_write mq-deadline \"$d\" || true; done");
+        L << sh(R"BASH(citadel_restore /sys/devices/system/cpu/intel_pstate/no_turbo
+citadel_restore /sys/devices/system/cpu/cpufreq/boost
+citadel_restore /sys/firmware/acpi/platform_profile
+for f in /sys/devices/system/cpu/cpu[0-9]*/power/energy_perf_bias; do citadel_restore "$f"; done)BASH");
+
+    // Gaming: pin the CPU clock, low-latency scheduler, no split-lock penalty
+    if (t.gpuPerformance)
+        L << sh(R"BASH(echo "CPU_FREQ: pinning scaling_min_freq to scaling_max_freq (Gaming)"
+for d in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do
+    [ -e "$d/scaling_min_freq" ] || continue
+    citadel_save "$d/scaling_min_freq"
+    max=$(cat "$d/scaling_max_freq" 2>/dev/null)
+    [ -n "$max" ] && { citadel_write "$max" "$d/scaling_min_freq" || true; }
+done
+d=/sys/devices/system/cpu/cpu0/cpufreq
+[ ! -e "$d/scaling_min_freq" ] || [ "$(cat "$d/scaling_min_freq")" = "$(cat "$d/scaling_max_freq")" ] \
+    || citadel_warn "CPU min-freq pin not applied (min $(cat "$d/scaling_min_freq"), max $(cat "$d/scaling_max_freq"))"
+f=/sys/devices/system/cpu/intel_pstate/min_perf_pct
+citadel_save "$f"; citadel_set 100 "$f" "intel_pstate min_perf_pct"
+
+sched_any=0
+for kv in latency_ns:500000 min_granularity_ns:100000 wakeup_granularity_ns:25000; do
+    k=${kv%%:*}; v=${kv#*:}
+    for f in /proc/sys/kernel/sched_$k /sys/kernel/debug/sched/$k; do
+        [ -e "$f" ] || continue
+        citadel_save "$f"; citadel_set "$v" "$f" "sched $k"; sched_any=1
+    done
+done
+[ "$sched_any" -eq 1 ] && echo "SCHED: low-latency CFS tunables applied" \
+    || echo "SCHED: CFS latency tunables not present (EEVDF kernel); skipped"
+f=/proc/sys/kernel/split_lock_mitigate
+citadel_save "$f"; citadel_set 0 "$f" "kernel.split_lock_mitigate")BASH");
+    else
+        L << sh(R"BASH(for d in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do citadel_restore "$d/scaling_min_freq"; done
+citadel_restore /sys/devices/system/cpu/intel_pstate/min_perf_pct
+for k in latency_ns min_granularity_ns wakeup_granularity_ns; do
+    for f in /proc/sys/kernel/sched_$k /sys/kernel/debug/sched/$k; do citadel_restore "$f"; done
+done
+citadel_restore /proc/sys/kernel/split_lock_mitigate)BASH");
+
+    // CPU shielding: keep system tasks off the cores reserved for the game, or undo it
+    if (t.cpuShielding) {
+        // Defence in depth: the root script only ever sees digits, commas and dashes
+        QString cpus = t.shieldCpus;
+        cpus.remove(QRegularExpression(QStringLiteral("[^0-9,-]")));
+        L << sh(R"BASH(echo "CPU_SHIELDING: computing topology..."
+online=$(citadel_expand "$(cat /sys/devices/system/cpu/online 2>/dev/null)")
+override=%1
+if [ -n "$override" ]; then
+    reserved=$(citadel_expand "$override")
+else
+    pool=$online
+    [ -r /sys/devices/cpu_core/cpus ] && pool=$(citadel_expand "$(cat /sys/devices/cpu_core/cpus)")  # hybrid Intel: P-cores
+    last=${pool##* }
+    reserved=$(citadel_expand "$(cat /sys/devices/system/cpu/cpu$last/topology/thread_siblings_list 2>/dev/null || echo "$last")")
+    if [ "$(echo $reserved | wc -w)" -lt 2 ]; then
+        prev=$(echo $pool | tr ' ' '\n' | grep -vx "$last" | tail -n1)
+        [ -n "$prev" ] && reserved="$prev $reserved"
+    fi
+fi
+sys=""
+for c in $online; do case " $reserved " in *" $c "*) ;; *) sys="$sys $c" ;; esac; done
+sys=${sys# }
+cores=$(for c in $sys; do
+    t=/sys/devices/system/cpu/cpu$c/topology
+    cat "$t/core_cpus_list" 2>/dev/null || cat "$t/thread_siblings_list" 2>/dev/null || echo "$c"
+done | sort -u | wc -l)
+if [ -z "$sys" ] || [ "$cores" -lt 4 ]; then
+    citadel_warn "CPU shielding skipped: only $cores core(s) would stay for the system"
+else
+    syslist=$(echo $sys | tr ' ' ',')
+    reslist=$(echo $reserved | tr ' ' ',')
+    ok=1
+    for unit in system.slice init.scope; do
+        systemctl set-property --runtime "$unit" AllowedCPUs="$syslist" || ok=0
+    done
+    grep -qw cpuset /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || ok=0
+    eff=$(cat /sys/fs/cgroup/system.slice/cpuset.cpus.effective 2>/dev/null)
+    [ "$(citadel_expand "$eff")" = "$sys" ] || ok=0
+    if [ "$ok" -eq 1 ]; then
+        touch "$CITADEL_STATE/shield"
+        if systemctl is-active -q irqbalance.service; then
+            systemctl stop irqbalance.service && touch "$CITADEL_STATE/irqbalance"
+        fi
+        if [ ! -e "$CITADEL_STATE/irq-affinity" ]; then
+            for f in /proc/irq/[0-9]*/smp_affinity_list; do
+                i=${f#/proc/irq/}; echo "${i%%/*} $(cat "$f" 2>/dev/null)"
+            done > "$CITADEL_STATE/irq-affinity"
+        fi
+        moved=0; managed=0
+        for f in /proc/irq/[0-9]*/smp_affinity_list; do
+            if citadel_write "$syslist" "$f"; then moved=$((moved + 1)); else managed=$((managed + 1)); fi
+        done
+        echo "CPU_SHIELDING: system.slice/init.scope on $syslist; CPUs $reslist reserved. IRQs moved: $moved, kernel-managed (left alone): $managed"
+    else
+        citadel_fail "CPU shielding: cpuset not applied (system.slice cpuset.cpus.effective='$eff', wanted $syslist)"
+    fi
+fi)BASH")
+                 .arg(q(cpus));
+    } else {
+        L << sh(R"BASH(if [ -e "$CITADEL_STATE/shield" ]; then
+    for unit in system.slice init.scope; do
+        systemctl set-property --runtime "$unit" AllowedCPUs= || citadel_warn "could not reset AllowedCPUs on $unit"
+    done
+    rm -f "$CITADEL_STATE/shield"
+fi
+if [ -r "$CITADEL_STATE/irq-affinity" ]; then
+    while read -r irq aff; do
+        [ -n "$aff" ] && citadel_write "$aff" "/proc/irq/$irq/smp_affinity_list" || true
+    done < "$CITADEL_STATE/irq-affinity"
+    rm -f "$CITADEL_STATE/irq-affinity"
+fi
+if [ -e "$CITADEL_STATE/irqbalance" ]; then
+    systemctl start irqbalance.service || citadel_warn "could not restart irqbalance"
+    rm -f "$CITADEL_STATE/irqbalance"
+fi)BASH");
+    }
+
+    // NVMe I/O scheduler and readahead
+    if (t.gpuPerformance)
+        L << sh(R"BASH(echo "NVMe: queue/scheduler none, read_ahead_kb 0 (Gaming — zero overhead)"
+for q in /sys/block/nvme*n[0-9]*/queue; do
+    [ -e "$q/scheduler" ] || continue
+    citadel_save "$q/scheduler"
+    if citadel_offers "$q/scheduler" none; then citadel_set none "$q/scheduler" "${q%/queue} scheduler"; fi
+    citadel_save "$q/read_ahead_kb"
+    citadel_set 0 "$q/read_ahead_kb" "${q%/queue} read_ahead_kb"
+done)BASH");
+    else
+        L << sh(R"BASH(for q in /sys/block/nvme*n[0-9]*/queue; do
+    citadel_restore "$q/scheduler"
+    citadel_restore "$q/read_ahead_kb"
+done)BASH");
 
     // Red Team: drop the page cache and cycle swap
     if (t.clearRamOnExit)
-        L << QStringLiteral("echo \"SHADOW PROTOCOL: Wiping PageCache and Swap Space to eliminate forensics...\"")
-          << QStringLiteral("sync && echo 3 > /proc/sys/vm/drop_caches || true")
-          << QStringLiteral("{ swapoff -a && swapon -a; } || true");
+        L << sh(R"BASH(echo "SHADOW PROTOCOL: Wiping PageCache and Swap Space to eliminate forensics..."
+sync && echo 3 > /proc/sys/vm/drop_caches || citadel_warn "drop_caches failed"
+{ swapoff -a && swapon -a; } || citadel_warn "swap cycle failed (not enough free RAM?)")BASH");
 
-    L << QStringLiteral("echo \"TUNING I/O: dirty_ratio=%1, dirty_background=%2\"").arg(t.dirtyRatio).arg(t.dirtyBackgroundRatio)
-      << QStringLiteral("sysctl -w vm.dirty_ratio=%1 || true").arg(t.dirtyRatio)
-      << QStringLiteral("sysctl -w vm.dirty_background_ratio=%1 || true").arg(t.dirtyBackgroundRatio);
+    // Writeback and swap behaviour, read back after setting
+    L << sh(R"BASH(echo "TUNING I/O: dirty_ratio=%1, dirty_background=%2, swappiness=%3"
+sysctl -qw vm.dirty_ratio=%1 vm.dirty_background_ratio=%2 vm.swappiness=%3 || citadel_warn "sysctl vm tuning rejected"
+for kv in vm.dirty_ratio=%1 vm.dirty_background_ratio=%2 vm.swappiness=%3; do
+    k=${kv%%=*}; v=${kv#*=}
+    [ "$(sysctl -n "$k" 2>/dev/null)" = "$v" ] || citadel_warn "$k: wanted $v, got $(sysctl -n "$k" 2>/dev/null)"
+done)BASH")
+             .arg(t.dirtyRatio)
+             .arg(t.dirtyBackgroundRatio)
+             .arg(t.swappiness);
 
-    L << QStringLiteral("citadel_write %1 /sys/module/pcie_aspm/parameters/policy || true")
-             .arg(t.gpuPerformance ? QStringLiteral("performance") : QStringLiteral("default"));
-
-    // Gaming: keep USB controllers awake (input lag). Other modes leave autosuspend alone.
+    // PCIe ASPM
     if (t.gpuPerformance)
-        L << QStringLiteral("echo \"USB_POWER: Forcing ON — preventing controller suspend during gaming\"")
-          << QStringLiteral("for f in /sys/bus/usb/devices/*/power/control; do citadel_write on \"$f\" || true; done");
+        L << sh(R"BASH(f=/sys/module/pcie_aspm/parameters/policy
+if [ ! -e "$f" ]; then
+    echo "PCIe ASPM: not controllable on this host; skipped"
+elif citadel_offers "$f" performance; then
+    citadel_save "$f"; citadel_set performance "$f" "PCIe ASPM policy"
+else
+    citadel_warn "PCIe ASPM policy 'performance' not offered"
+fi)BASH");
+    else
+        L << QStringLiteral("citadel_restore /sys/module/pcie_aspm/parameters/policy");
 
-    L << QStringLiteral("sysctl -w vm.swappiness=%1 || true").arg(t.swappiness);
-    if (!t.thpMode.isEmpty())
-        L << QStringLiteral("citadel_write %1 /sys/kernel/mm/transparent_hugepage/enabled || true").arg(t.thpMode)
-          << QStringLiteral("citadel_write %1 /sys/kernel/mm/transparent_hugepage/defrag || true").arg(t.thpMode);
+    // Gaming: keep USB controllers awake (input lag). Other modes put back what was there.
+    if (t.gpuPerformance)
+        L << sh(R"BASH(echo "USB_POWER: Forcing ON — preventing controller suspend during gaming"
+for f in /sys/bus/usb/devices/*/power/control; do
+    [ -e "$f" ] || continue
+    citadel_save "$f"; citadel_write on "$f" || true
+done)BASH");
+    else
+        L << QStringLiteral("for f in /sys/bus/usb/devices/*/power/control; do citadel_restore \"$f\"; done");
 
-    // Stealth: browser cache on tmpfs
+    // Transparent hugepages: defrag follows the mode through a lookup table
+    if (!t.thpMode.isEmpty()) {
+        static const QHash<QString, QString> thpDefrag{{QStringLiteral("madvise"), QStringLiteral("defer+madvise")},
+                                                       {QStringLiteral("never"), QStringLiteral("never")},
+                                                       {QStringLiteral("always"), QStringLiteral("always")}};
+        L << sh(R"BASH(citadel_set %1 /sys/kernel/mm/transparent_hugepage/enabled "THP enabled"
+if citadel_offers /sys/kernel/mm/transparent_hugepage/defrag %2; then
+    citadel_set %2 /sys/kernel/mm/transparent_hugepage/defrag "THP defrag"
+fi)BASH")
+                 .arg(q(t.thpMode), q(thpDefrag.value(t.thpMode, QStringLiteral("madvise"))));
+    }
+
+    // Stealth: scratch tmpfs for the browser cache (nothing is redirected into it yet)
     if (t.stealthMode)
-        L << QStringLiteral("echo \"Storage: Ephemeral mode (Browser Cache in tmpfs)...\"")
-          << QStringLiteral("mkdir -p /tmp/ephemeral_browsing")
-          << QStringLiteral("mountpoint -q /tmp/ephemeral_browsing || mount -t tmpfs -o size=2G tmpfs /tmp/ephemeral_browsing 2>/dev/null || true");
-    L << QStringLiteral("sysctl -w fs.inotify.max_user_watches=1048576 2>/dev/null || true");
+        L << sh(R"BASH(echo "Storage: Ephemeral tmpfs at /tmp/ephemeral_browsing (point your browser cache here)..."
+mkdir -p /tmp/ephemeral_browsing
+mountpoint -q /tmp/ephemeral_browsing || mount -t tmpfs -o size=2G,mode=1777,nosuid,nodev tmpfs /tmp/ephemeral_browsing || citadel_warn "ephemeral tmpfs mount failed")BASH");
+    // Raise inotify watches, never lower them
+    L << QStringLiteral("[ \"$(sysctl -n fs.inotify.max_user_watches 2>/dev/null || echo 0)\" -ge 1048576 ]"
+                        " || sysctl -qw fs.inotify.max_user_watches=1048576 || true");
 
     // GPU performance level (amdgpu) and gamescope priority
     if (t.gpuPerformance)
-        L << QStringLiteral("echo \"GPU_PERF: Setting AMD power_dpm_force_performance_level=high\"")
-          << QStringLiteral("for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do citadel_write high \"$f\" || true; done")
-          << QStringLiteral("echo \"Gamescope: Elevating priority...\"")
-          << QStringLiteral("for pid in $(pgrep gamescope); do") << QStringLiteral("    renice -n -10 -p $pid 2>/dev/null || true")
-          << QStringLiteral("done");
+        L << sh(R"BASH(echo "GPU_PERF: Setting AMD power_dpm_force_performance_level=high"
+amd_cards=""
+for card in /sys/class/drm/card[0-9]*; do
+    case "${card##*/}" in *-*) continue ;; esac
+    [ "$(cat "$card/device/vendor" 2>/dev/null)" = 0x1002 ] && [ -e "$card/device/power_dpm_force_performance_level" ] && amd_cards="$amd_cards $card"
+done
+n=$(echo $amd_cards | wc -w)
+for card in $amd_cards; do
+    [ "$n" -gt 1 ] && [ "$(cat "$card/device/boot_vga" 2>/dev/null)" = 1 ] && continue
+    f=$card/device/power_dpm_force_performance_level
+    if [ "$(cat "$f")" = manual ]; then echo "GPU_PERF: ${card##*/} is in manual mode (LACT/CoreCtrl); left alone"; continue; fi
+    citadel_save "$f"; citadel_set high "$f" "${card##*/} DPM level" || true
+done
+echo "Gamescope: Elevating priority..."
+for pid in $(pgrep -x 'gamescope|gamescope-wl'); do
+    s=$CITADEL_STATE/nice-gs-$pid
+    [ -e "$s" ] || printf '%s %s\n' "$(cat /proc/$pid/comm)" "$(ps -o ni= -p "$pid" | tr -d ' ')" > "$s"
+    renice -n -10 -p "$pid" >/dev/null 2>&1 || citadel_warn "renice gamescope $pid"
+done)BASH");
     else
-        L << QStringLiteral("for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do citadel_write auto \"$f\" || true; done");
+        L << sh(R"BASH(for f in /sys/class/drm/card[0-9]*/device/power_dpm_force_performance_level; do citadel_restore "$f"; done
+for s in "$CITADEL_STATE"/nice-gs-*; do
+    [ -e "$s" ] || continue
+    pid=${s##*-}; read -r comm ni < "$s"
+    [ "$(cat /proc/$pid/comm 2>/dev/null)" = "$comm" ] && renice -n "$ni" -p "$pid" >/dev/null 2>&1
+    rm -f "$s"
+done)BASH");
 
     // Network stealth: MAC, transparent Tor routing, SSH reject, Bluetooth radio
-    static const char* const torRules[] = {"-p tcp --syn -j REDIRECT --to-ports 9040",
-                                           "-p udp --dport 53 -j REDIRECT --to-ports 5353"};
-    const QString sshRule = QStringLiteral("-p tcp --dport 22 -j REJECT --reject-with tcp-reset");
-    const QString nmConn = QStringLiteral(
-        "$(nmcli -t -f NAME,DEVICE connection show active | grep wlan0 | cut -d: -f1)");
     if (t.stealthMode) {
-        L << QStringLiteral("echo \"STEALTH_MODE ACTIVE: Randomizing MAC...\"")
-          << QStringLiteral("nmcli connection modify %1 802-11-wireless.cloned-mac-address random 2>/dev/null || true").arg(nmConn)
-          << QStringLiteral("nmcli device disconnect wlan0 2>/dev/null || true")
-          << QStringLiteral("nmcli device connect wlan0 2>/dev/null || true");
-        L << QStringLiteral("echo \"Network: Transparent Tor Routing Active...\"");
-        for (const char* r : torRules)
-            L << QStringLiteral("iptables -t nat -C OUTPUT %1 2>/dev/null || iptables -t nat -A OUTPUT %1 2>/dev/null || true")
-                     .arg(QLatin1String(r));
-        L << QStringLiteral("iptables -C INPUT %1 2>/dev/null || iptables -A INPUT %1 2>/dev/null || true").arg(sshRule);
-        L << QStringLiteral("rfkill block bluetooth 2>/dev/null || true");
+        L << sh(R"BASH(echo "STEALTH_MODE ACTIVE: Randomizing MAC..."
+for dev in $(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi"{print $1}'); do
+    conn=$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)
+    [ -n "$conn" ] || continue
+    if ! grep -qF "$conn"$'\t' "$CITADEL_STATE/mac" 2>/dev/null; then
+        printf '%s\t%s\n' "$conn" "$(nmcli -g 802-11-wireless.cloned-mac-address connection show "$conn" 2>/dev/null)" >> "$CITADEL_STATE/mac"
+    fi
+    nmcli connection modify "$conn" 802-11-wireless.cloned-mac-address random || { citadel_warn "MAC randomisation failed on $dev"; continue; }
+    nmcli device disconnect "$dev" >/dev/null 2>&1; nmcli device connect "$dev" >/dev/null 2>&1 || citadel_warn "$dev did not reconnect"
+done
+echo "Network: Transparent Tor Routing..."
+tor_uid=$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || id -u _tor 2>/dev/null)
+if [ -z "$tor_uid" ] || ! ss -ltnpH 'sport = :9040' 2>/dev/null | grep -q '"tor"' || ! ss -lunpH 'sport = :5353' 2>/dev/null | grep -q '"tor"'; then
+    citadel_fail "Tor is not listening on TransPort 9040 and DNSPort 5353 (or no tor user); traffic NOT redirected"
+else
+    iptables -t nat -C OUTPUT -o lo -j RETURN 2>/dev/null || iptables -t nat -I OUTPUT 1 -o lo -j RETURN
+    iptables -t nat -C OUTPUT -m owner --uid-owner "$tor_uid" -j RETURN 2>/dev/null || iptables -t nat -I OUTPUT 1 -m owner --uid-owner "$tor_uid" -j RETURN
+    iptables -t nat -C OUTPUT -p tcp --syn -j REDIRECT --to-ports 9040 2>/dev/null || iptables -t nat -A OUTPUT -p tcp --syn -j REDIRECT --to-ports 9040 || citadel_fail "Tor TCP redirect"
+    iptables -t nat -C OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353 || citadel_fail "Tor DNS redirect"
+fi
+iptables -C INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset || citadel_warn "SSH reject rule"
+if ! rfkill list bluetooth 2>/dev/null | grep -q 'Soft blocked: yes'; then touch "$CITADEL_STATE/bt-blocked"; fi
+rfkill block bluetooth 2>/dev/null || true)BASH");
     } else {
-        L << QStringLiteral("nmcli connection modify %1 802-11-wireless.cloned-mac-address permanent 2>/dev/null || true").arg(nmConn);
-        L << QStringLiteral("echo \"Network: Normal routing (No Tor)...\"");
-        for (const char* r : torRules)
-            L << QStringLiteral("while iptables -t nat -D OUTPUT %1 2>/dev/null; do :; done").arg(QLatin1String(r));
-        L << QStringLiteral("while iptables -D INPUT %1 2>/dev/null; do :; done").arg(sshRule);
-        L << QStringLiteral("rfkill unblock bluetooth 2>/dev/null || true");
+        L << sh(R"BASH(if [ -r "$CITADEL_STATE/mac" ]; then
+    while IFS=$'\t' read -r conn prev; do
+        nmcli connection modify "$conn" 802-11-wireless.cloned-mac-address "$prev" 2>/dev/null || citadel_warn "could not restore MAC setting of '$conn'"
+    done < "$CITADEL_STATE/mac"
+    rm -f "$CITADEL_STATE/mac"
+fi
+echo "Network: Normal routing (No Tor)..."
+while iptables -t nat -D OUTPUT -p tcp --syn -j REDIRECT --to-ports 9040 2>/dev/null; do :; done
+while iptables -t nat -D OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null; do :; done
+while iptables -t nat -D OUTPUT -o lo -j RETURN 2>/dev/null; do :; done
+tor_uid=$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || id -u _tor 2>/dev/null)
+[ -n "$tor_uid" ] && while iptables -t nat -D OUTPUT -m owner --uid-owner "$tor_uid" -j RETURN 2>/dev/null; do :; done
+while iptables -D INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset 2>/dev/null; do :; done
+if [ -e "$CITADEL_STATE/bt-blocked" ]; then rfkill unblock bluetooth 2>/dev/null || true; rm -f "$CITADEL_STATE/bt-blocked"; fi)BASH");
     }
 
-    // Gaming: protect games from the OOM killer
+    // Gaming: protect running games from the OOM killer
     if (t.gpuPerformance)
-        L << QStringLiteral("echo \"OOM Killer: Protecting Steam/Games...\"")
-          << QStringLiteral("for pid in $(pgrep -f \"steam|hl2_linux|csgo|dota2\"); do")
-          << QStringLiteral("    citadel_write -1000 /proc/$pid/oom_score_adj || true") << QStringLiteral("done");
+        L << sh(R"BASH(echo "OOM Killer: lowering oom_score_adj of running Steam/Proton/game processes to -500..."
+for pid in $(citadel_game_pids); do
+    s=$CITADEL_STATE/oom-$pid
+    [ -e "$s" ] || printf '%s %s\n' "$(cat /proc/$pid/comm 2>/dev/null)" "$(cat /proc/$pid/oom_score_adj 2>/dev/null)" > "$s"
+    citadel_write -500 "/proc/$pid/oom_score_adj" || true
+done)BASH");
+    else
+        L << sh(R"BASH(for s in "$CITADEL_STATE"/oom-*; do
+    [ -e "$s" ] || continue
+    pid=${s##*-}; read -r comm adj < "$s"
+    [ "$(cat /proc/$pid/comm 2>/dev/null)" = "$comm" ] && citadel_write "$adj" "/proc/$pid/oom_score_adj"
+    rm -f "$s"
+done)BASH");
 
     // Audio priority
     if (t.gpuPerformance || t.gamingAudio)
-        L << QStringLiteral("echo \"Pipewire: Increasing gaming audio priority...\"")
-          << QStringLiteral("for pid in $(pgrep pipewire); do") << QStringLiteral("    renice -n -15 -p $pid 2>/dev/null || true")
-          << QStringLiteral("    ionice -c 1 -n 0 -p $pid 2>/dev/null || true") << QStringLiteral("done")
-          << QStringLiteral("for pid in $(pgrep wireplumber); do") << QStringLiteral("    renice -n -15 -p $pid 2>/dev/null || true")
-          << QStringLiteral("done");
+        L << sh(R"BASH(echo "Pipewire: Increasing gaming audio priority..."
+for pid in $(pgrep -x 'pipewire|pipewire-pulse|wireplumber'); do
+    s=$CITADEL_STATE/nice-au-$pid
+    [ -e "$s" ] || printf '%s %s\n' "$(cat /proc/$pid/comm)" "$(ps -o ni= -p "$pid" | tr -d ' ')" > "$s"
+    for t in /proc/$pid/task/[0-9]*; do
+        renice -n -15 -p "${t##*/}" >/dev/null 2>&1 || true
+        ionice -c 2 -n 0 -p "${t##*/}" 2>/dev/null || true
+    done
+done
+if [ "$(cat /proc/sys/kernel/sched_rt_runtime_us 2>/dev/null || echo -1)" -gt 0 ]; then
+    for pid in $(pgrep -x pipewire); do
+        for t in /proc/$pid/task/[0-9]*; do
+            case "$(cat "$t/comm" 2>/dev/null)" in data-loop*) ;; *) continue ;; esac
+            tid=${t##*/}
+            chrt -p "$tid" 2>/dev/null | grep -q SCHED_FIFO && continue   # rtkit already did it
+            if chrt -f -p 80 "$tid" 2>/dev/null && chrt -p "$tid" 2>/dev/null | grep -q SCHED_FIFO; then
+                echo "$tid" >> "$CITADEL_STATE/audio-rt"
+            else
+                citadel_warn "could not give PipeWire thread $tid SCHED_FIFO"
+            fi
+        done
+    done
+else
+    echo "Pipewire: RT throttling disabled (sched_rt_runtime_us=-1); not using SCHED_FIFO"
+fi)BASH");
     else
-        L << QStringLiteral("for pid in $(pgrep pipewire wireplumber); do renice -n 0 -p $pid 2>/dev/null || true; done");
+        L << sh(R"BASH(for s in "$CITADEL_STATE"/nice-au-*; do
+    [ -e "$s" ] || continue
+    pid=${s##*-}; read -r comm ni < "$s"
+    if [ "$(cat /proc/$pid/comm 2>/dev/null)" = "$comm" ]; then
+        for t in /proc/$pid/task/[0-9]*; do
+            renice -n "$ni" -p "${t##*/}" >/dev/null 2>&1 || true
+            ionice -c 0 -p "${t##*/}" 2>/dev/null || true
+        done
+    fi
+    rm -f "$s"
+done
+if [ -r "$CITADEL_STATE/audio-rt" ]; then
+    while read -r tid; do chrt -o -p 0 "$tid" 2>/dev/null || true; done < "$CITADEL_STATE/audio-rt"
+    rm -f "$CITADEL_STATE/audio-rt"
+fi)BASH");
 }
 
 }  // namespace
@@ -335,7 +689,8 @@ QString buildApplyScript(const ApplyRequest& req)
         }
     }
 
-    L << QStringLiteral("if [ \"$CITADEL_FAILURES\" -gt 0 ]; then")
+    L << QStringLiteral("[ \"$CITADEL_WARNINGS\" -gt 0 ] && echo \"RECONCILE_WARNINGS: $CITADEL_WARNINGS tuning step(s) not applied (see WARNING lines)\"")
+      << QStringLiteral("if [ \"$CITADEL_FAILURES\" -gt 0 ]; then")
       << QStringLiteral("    echo \"RECONCILE_FAILED: $CITADEL_FAILURES step(s) failed\"") << QStringLiteral("    exit 1")
       << QStringLiteral("fi") << QStringLiteral("echo \"RECONCILE_SUCCESS\"");
     return L.join(u'\n');
