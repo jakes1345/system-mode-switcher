@@ -103,10 +103,8 @@ void reap(QProcess* p)
 
 // Real command lines of the default host processes, and ones that only mention them
 const QHash<QString, QStringList> kHostPrograms{
-    {QStringLiteral("qdrant"),
-     {QStringLiteral("qdrant --config-path /etc/qdrant/config.yaml"), QStringLiteral("/usr/local/bin/qdrant")}},
-    {QStringLiteral("shadow-sentinel"), {QStringLiteral("python3 -m shadowcypher.core.irc_bot")}},
-    {QStringLiteral("shadow-hub"), {QStringLiteral("/home/jack/ShadowCypher/.venv/bin/python3.12 -m shadowcypher.core.hub")}},
+    {QStringLiteral("ollama"),
+     {QStringLiteral("/home/jack/.local/bin/ollama serve"), QStringLiteral("ollama serve")}},
     {QStringLiteral("friday-hands"),
      {QStringLiteral("/media/jack/New Volume/FRIDAY_AI/friday-hands/.venv/bin/python -m uvicorn"
                      " hands_server:app --host 127.0.0.1 --port 8102")}},
@@ -117,6 +115,8 @@ const QStringList kBystanders{
     QStringLiteral("python3 -m shadowcypher.core.hub_tests"),
     QStringLiteral("bash -c pgrep -af 'friday_hands|8102'"),
     QStringLiteral("bash -c python3 -m shadowcypher.core.hub"),
+    QStringLiteral("/home/jack/.local/bin/ollama run llama3"),
+    QStringLiteral("nvim ollama serve notes.md"),
 };
 
 }  // namespace
@@ -658,11 +658,11 @@ private slots:
     void describeProfileListsWhatItTouches()
     {
         const Config c = loadConfig(QStringLiteral("/nonexistent/path.toml"));
-        const QString gaming = describeProfile(*c.profiles.find(QStringLiteral("Gaming")), c.services).join(u'\n');
+        const QString gaming = describeProfile(*c.profiles.find(QStringLiteral("Gaming")), c).join(u'\n');
         QVERIFY(gaming.contains(QStringLiteral("governor performance")));
         QVERIFY(gaming.contains(QStringLiteral("Stops: ")));
         QVERIFY(!gaming.contains(QStringLiteral("schedutil")));
-        const QString balanced = describeProfile(*c.profiles.find(QStringLiteral("Balanced")), c.services).join(u'\n');
+        const QString balanced = describeProfile(*c.profiles.find(QStringLiteral("Balanced")), c).join(u'\n');
         QVERIFY(balanced.contains(QStringLiteral("Leaves alone: ")));
         QVERIFY(!balanced.contains(QStringLiteral("Starts: ")));
         QVERIFY(!balanced.contains(QStringLiteral("Stops: ")));

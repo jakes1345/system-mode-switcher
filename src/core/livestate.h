@@ -49,6 +49,6 @@ QString selectedChoice(const QString& raw);
 QList<int> expandCpuList(const QString& list);
 
 // What a profile really does, generated from its settings so it cannot drift
-QStringList describeProfile(const ProfileConfig& p, const QList<ServiceConfig>& services);
+QStringList describeProfile(const ProfileConfig& p, const Config& config);
 
 }  // namespace citadel

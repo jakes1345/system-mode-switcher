@@ -103,7 +103,7 @@ int describe(const QString& name)
         return 1;
     }
     out(p->icon + u' ' + p->name);
-    for (const QString& line : describeProfile(*p, config.services))
+    for (const QString& line : describeProfile(*p, config))
         out(QStringLiteral("  • ") + line);
     return 0;
 }

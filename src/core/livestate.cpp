@@ -221,7 +221,7 @@ QList<Knob> KernelProbe::sample(const TweakConfig* t)
     return out;
 }
 
-QStringList describeProfile(const ProfileConfig& p, const QList<ServiceConfig>& services)
+QStringList describeProfile(const ProfileConfig& p, const Config& config)
 {
     const TweakConfig& t = p.tweaks;
     QStringList out;
@@ -250,9 +250,13 @@ QStringList describeProfile(const ProfileConfig& p, const QList<ServiceConfig>& 
         out << QStringLiteral("Gaming-only kernel tuning restored to what it was before");
 
     QStringList on, off, untouched;
-    for (const ServiceConfig& s : services) {
+    for (const ServiceConfig& s : config.services) {
         const std::optional<bool> want = p.services.get(s.name);
         (want ? (*want ? on : off) : untouched) << (s.display.isEmpty() ? s.name : s.display);
+    }
+    for (const ProcessConfig& pr : config.processes) {
+        const std::optional<bool> want = p.processes.get(pr.id);
+        (want ? (*want ? on : off) : untouched) << (pr.display.isEmpty() ? pr.id : pr.display);
     }
     if (!on.isEmpty())
         out << QStringLiteral("Starts: ") + on.join(QStringLiteral(", "));

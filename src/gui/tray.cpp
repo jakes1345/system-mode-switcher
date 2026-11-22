@@ -80,7 +80,7 @@ void Tray::activate(const QString& name)
                    if (r.success) {
                        setActiveProfile(name);
                        notify(prof ? QStringLiteral("%1 %2 MODE").arg(prof->icon, prof->name.toUpper()) : name,
-                              prof ? describeProfile(*prof, m_config.services).mid(0, 3).join(u'\n') : r.message);
+                              prof ? describeProfile(*prof, m_config).mid(0, 3).join(u'\n') : r.message);
                    } else {
                        notify(QStringLiteral("Obsidian Citadel"), r.message);
                    }

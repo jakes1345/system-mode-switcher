@@ -154,14 +154,12 @@ QList<ServiceConfig> defaultServices()
         S("smbd.service", "Samba (SMB)", "SMB network file sharing", "Network"),
         S("nmbd.service", "Samba (NMB)", "NetBIOS name server", "Network"),
         S("tor@default.service", "Tor", "Anonymizing overlay network", "Security"),
-        S("shadow-cypher.service", "ShadowCypher", "Tactical router panel", "Security"),
         S("cups.service", "CUPS", "Print spooler service", "System"),
         S("cups-browsed.service", "CUPS Browsed", "Printer discovery daemon", "System"),
         S("tailscaled.service", "Tailscale", "Mesh VPN daemon", "Network"),
         S("bluetooth.service", "Bluetooth", "Bluetooth service daemon", "System"),
         S("ModemManager.service", "ModemManager", "Cellular modem daemon", "Network"),
         S("lactd.service", "LACT", "GPU control & power daemon", "System"),
-        S("ollama.service", "Ollama", "Local LLM runner daemon", "Data & AI"),
     };
 }
 
@@ -179,12 +177,6 @@ QList<ProcessConfig> defaultProcesses()
                              QString::fromUtf8(kind)};
     };
     return {
-        P("qdrant", "Qdrant Vector DB", "Standalone vector database", "^([^ ]*/)?qdrant( |$)",
-          "qdrant --config-path /etc/qdrant/config.yaml"),
-        P("shadow-sentinel", "Sentinel AI", "Headless Recon Bot",
-          R"(^[^ ]*python[0-9.]* -m shadowcypher\.core\.irc_bot( |$))", "python3 -m shadowcypher.core.irc_bot"),
-        P("shadow-hub", "ShadowHub", "Core Tactical Backend",
-          R"(^[^ ]*python[0-9.]* -m shadowcypher\.core\.hub( |$))", "python3 -m shadowcypher.core.hub"),
         // A systemd user unit: started/stopped through the user's own manager
         P("friday-hands", "Friday Hands", "AI agent execution server",
           R"(^/media/jack/New Volume/FRIDAY_AI/friday-hands/\.venv/bin/python -m uvicorn hands_server:app( |$))",
@@ -199,12 +191,9 @@ QList<ProcessConfig> defaultProcesses()
           "docker compose -f '/media/jack/New Volume/POI/docker-compose.yml' stop 2>/dev/null || docker compose -f "
           "'/home/jack/POI/docker-compose.yml' stop",
           "compose"),
-        P("compose-battleground", "Battleground Lab", "OWASP Juice Shop lab (Docker)", "battleground-juice-shop",
-          "docker compose -f '/home/jack/ShadowCypher/shadowcypher/battleground/docker-compose.yml' up -d",
-          "docker compose -f '/home/jack/ShadowCypher/shadowcypher/battleground/docker-compose.yml' stop", "compose"),
-        P("compose-plandex", "Plandex AI Stack", "Plandex AI Postgres DB (Docker)", "plandex-postgres",
-          "docker compose -f '/home/jack/plandex-cli-v2.2.1/app/docker-compose.yml' up -d",
-          "docker compose -f '/home/jack/plandex-cli-v2.2.1/app/docker-compose.yml' stop", "compose"),
+        P("ollama", "Ollama", "Local LLM runner (transient user unit)", R"(^([^ ]*/)?ollama serve( |$))",
+          "systemd-run --user --unit=citadel-ollama --collect /home/jack/.local/bin/ollama serve",
+          "systemctl --user stop citadel-ollama.service"),
     };
 }
 
@@ -225,17 +214,9 @@ BoolMap overlay(BoolMap base, const BoolMap& top)
     return base;
 }
 
-BoolMap processes(bool qdrant, bool sentinel, bool hub, bool hands, bool friday, bool poi, bool battleground,
-                  bool plandex)
+BoolMap processes(bool hands, bool friday, bool poi, bool ollama)
 {
-    return boolMap({{"qdrant", qdrant},
-                    {"shadow-sentinel", sentinel},
-                    {"shadow-hub", hub},
-                    {"friday-hands", hands},
-                    {"compose-friday-ai", friday},
-                    {"compose-poi", poi},
-                    {"compose-battleground", battleground},
-                    {"compose-plandex", plandex}});
+    return boolMap({{"friday-hands", hands}, {"compose-friday-ai", friday}, {"compose-poi", poi}, {"ollama", ollama}});
 }
 
 ProfileConfig profile(const char* name, const char* desc, const char* color, const char* icon)
@@ -256,10 +237,10 @@ ProfileMap defaultProfiles()
     BoolMap allOff;
     for (const auto& s : defaultServices())
         allOff.set(s.name, false);
+    // Gaming keeps controllers/headsets, GPU control and the public sites up
     const BoolMap keepOn = boolMap({{"bluetooth.service", true},
                                     {"lactd.service", true},
-                                    {"cloudflared.service", true},
-                                    {"tailscaled.service", true}});
+                                    {"cloudflared.service", true}});
     const BoolMap svcProgramming = boolMap({
         {"fail2ban.service", false}, {"snort.service", false}, {"openvpn.service", false},
         {"mysql.service", true}, {"postgresql@16-main.service", true},
@@ -267,10 +248,10 @@ ProfileMap defaultProfiles()
         {"nginx.service", true}, {"cloudflared.service", true}, {"avahi-daemon.service", false},
         {"php8.3-fpm.service", true}, {"postfix@-.service", false},
         {"smbd.service", true}, {"nmbd.service", true},
-        {"tor@default.service", false}, {"shadow-cypher.service", true},
+        {"tor@default.service", false},
         {"cups.service", true}, {"cups-browsed.service", true},
         {"tailscaled.service", true}, {"bluetooth.service", true},
-        {"ModemManager.service", false}, {"lactd.service", true}, {"ollama.service", false},
+        {"ModemManager.service", false}, {"lactd.service", true},
     });
 
     ProfileMap out;
@@ -281,7 +262,7 @@ ProfileMap defaultProfiles()
     ProfileConfig gaming = profile(
         "Gaming", "Maximum FPS. Kills everything non-essential (Docker, DBs, web servers).", "#e74c3c", "🎮");
     gaming.services = overlay(allOff, keepOn);
-    gaming.processes = processes(false, false, false, false, false, false, false, false);
+    gaming.processes = processes(false, false, false, false);
     gaming.tweaks.swappiness = 10;
     gaming.tweaks.compositorUnredirect = true;
     gaming.tweaks.gpuPerformance = true;
@@ -294,19 +275,19 @@ ProfileMap defaultProfiles()
     out.insert(gaming);
 
     ProfileConfig programming = profile(
-        "Programming", "Full dev stack. Docker, DBs, Nginx, Samba, Cloudflare. AI model off.", "#2ecc71", "💻");
+        "Programming", "Full dev stack: Docker, MySQL, PostgreSQL, Nginx + PHP, Samba, Cloudflare Tunnel. AI off.", "#2ecc71", "💻");
     programming.services = svcProgramming;
-    programming.processes = processes(false, false, false, false, false, false, false, true);
+    programming.processes = processes(false, false, false, false);
     out.insert(programming);
 
     ProfileConfig aiDev = profile(
-        "AI + Dev", "LLM + Friday AI stack + Vector DB + full dev stack online.", "#9b59b6", "🧠");
-    aiDev.services = overlay(svcProgramming, boolMap({{"ollama.service", true}}));
-    aiDev.processes = processes(true, false, false, true, true, false, false, true);
+        "AI + Dev", "Full dev stack + Ollama + Friday AI stack (WebUI, Brain, Qdrant) + Friday Hands.", "#9b59b6", "🧠");
+    aiDev.services = svcProgramming;
+    aiDev.processes = processes(true, true, false, true);
     out.insert(aiDev);
 
     ProfileConfig redTeam = profile(
-        "Red Team", "Offensive security lab. Stealth + IDS + Tor + Battleground lab.", "#ff1744", "🔴");
+        "Red Team", "Stealth: random MAC, Tor routing, IDS armed. No tunnels or VPN mesh; Docker for labs.", "#ff1744", "🔴");
     redTeam.services = boolMap({
         {"fail2ban.service", true}, {"snort.service", true}, {"openvpn.service", false},
         {"mysql.service", false}, {"postgresql@16-main.service", false},
@@ -314,12 +295,12 @@ ProfileMap defaultProfiles()
         {"nginx.service", false}, {"cloudflared.service", false}, {"avahi-daemon.service", false},
         {"php8.3-fpm.service", false}, {"postfix@-.service", false},
         {"smbd.service", false}, {"nmbd.service", false},
-        {"tor@default.service", true}, {"shadow-cypher.service", false},
+        {"tor@default.service", true},
         {"cups.service", false}, {"cups-browsed.service", false},
-        {"tailscaled.service", true}, {"bluetooth.service", false},
-        {"ModemManager.service", false}, {"lactd.service", true}, {"ollama.service", false},
+        {"tailscaled.service", false}, {"bluetooth.service", false},
+        {"ModemManager.service", false}, {"lactd.service", true},
     });
-    redTeam.processes = processes(false, true, true, false, false, false, true, false);
+    redTeam.processes = processes(false, false, false, false);
     redTeam.tweaks.stealthMode = true;
     redTeam.tweaks.clearRamOnExit = true;
     out.insert(redTeam);
@@ -333,12 +314,12 @@ ProfileMap defaultProfiles()
         {"nginx.service", true}, {"cloudflared.service", false}, {"avahi-daemon.service", false},
         {"php8.3-fpm.service", false}, {"postfix@-.service", false},
         {"smbd.service", true}, {"nmbd.service", true},
-        {"tor@default.service", false}, {"shadow-cypher.service", false},
+        {"tor@default.service", false},
         {"cups.service", false}, {"cups-browsed.service", false},
         {"tailscaled.service", true}, {"bluetooth.service", true},
-        {"ModemManager.service", false}, {"lactd.service", true}, {"ollama.service", false},
+        {"ModemManager.service", false}, {"lactd.service", true},
     });
-    gameDev.processes = processes(false, false, false, false, false, false, false, false);
+    gameDev.processes = processes(false, false, false, false);
     out.insert(gameDev);
 
     return out;

@@ -567,7 +567,7 @@ void MainWindow::finishApply(bool ok)
     QString title = QStringLiteral("Obsidian Citadel"), body, msg;
     if (ok && prof) {
         title = QStringLiteral("%1 %2 MODE").arg(prof->icon, prof->name.toUpper());
-        QStringList lines = describeProfile(*prof, m_config.services);
+        QStringList lines = describeProfile(*prof, m_config);
         lines.removeIf([](const QString& l) { return l.startsWith(QStringLiteral("Leaves alone")); });
         body = QStringLiteral("• ") + lines.join(QStringLiteral("\n• "));
         msg = QStringLiteral("✅ %1 %2 mode activated successfully.").arg(prof->icon, prof->name);
