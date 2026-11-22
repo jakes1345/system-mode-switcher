@@ -238,14 +238,13 @@ BoolMap processes(bool qdrant, bool sentinel, bool hub, bool hands, bool friday,
                     {"compose-plandex", plandex}});
 }
 
-ProfileConfig profile(const char* name, const char* desc, const char* color, const char* icon, const char* message)
+ProfileConfig profile(const char* name, const char* desc, const char* color, const char* icon)
 {
     ProfileConfig p;
     p.name = QString::fromUtf8(name);
     p.description = QString::fromUtf8(desc);
     p.color = QString::fromUtf8(color);
     p.icon = QString::fromUtf8(icon);
-    p.activationMessage = QString::fromUtf8(message);
     p.builtin = true;
     return p;
 }
@@ -277,16 +276,7 @@ ProfileMap defaultProfiles()
     ProfileMap out;
 
     ProfileConfig gaming = profile(
-        "Gaming", "Maximum FPS. Kills everything non-essential (Docker, DBs, web servers).", "#e74c3c", "🎮",
-        "GAMING MODE ACTIVE\n\n"
-        "• CPU Governor → PERFORMANCE (all 12 threads locked to 4.2 GHz)\n"
-        "• Docker + Containerd + ALL Docker Stacks → TERMINATED (~2 GB RAM freed)\n"
-        "• MySQL + PostgreSQL + Ollama → KILLED\n"
-        "• Nginx + PHP-FPM + Postfix + Tor + Fail2Ban → KILLED\n"
-        "• THP → DISABLED (zero compaction latency spikes)\n"
-        "• Swappiness → 10 (minimal swap pressure)\n"
-        "• Pipewire low-latency audio boosted\n"
-        "• LACT GPU control + Bluetooth + Cloudflare Tunnel → KEPT");
+        "Gaming", "Maximum FPS. Kills everything non-essential (Docker, DBs, web servers).", "#e74c3c", "🎮");
     gaming.services = overlay(allOff, keepOn);
     gaming.processes = processes(false, false, false, false, false, false, false, false);
     gaming.tweaks.swappiness = 10;
@@ -301,50 +291,19 @@ ProfileMap defaultProfiles()
     out.insert(gaming);
 
     ProfileConfig programming = profile(
-        "Programming", "Full dev stack. Docker, DBs, Nginx, Samba, Cloudflare. AI model off.", "#2ecc71", "💻",
-        "DEV MODE ACTIVE\n\n"
-        "• Docker + Containerd → ON\n"
-        "• Plandex DB stack → ONLINE\n"
-        "• PostgreSQL 16 + MySQL → ON\n"
-        "• Nginx (phaze.world/xat.dev) + PHP-FPM → ON\n"
-        "• Cloudflare Tunnel + Samba → ON\n"
-        "• ShadowCypher Panel → ON\n"
-        "• Heavy AI stacks (Ollama/Friday AI) → OFF (saving RAM for builds)\n"
-        "• CPU Governor → schedutil (balanced)\n"
-        "• Swappiness → 30");
+        "Programming", "Full dev stack. Docker, DBs, Nginx, Samba, Cloudflare. AI model off.", "#2ecc71", "💻");
     programming.services = svcProgramming;
     programming.processes = processes(false, false, false, false, false, false, false, true);
     out.insert(programming);
 
     ProfileConfig aiDev = profile(
-        "AI + Dev", "LLM + Friday AI stack + Vector DB + full dev stack online.", "#9b59b6", "🧠",
-        "AI + DEV MODE ACTIVE\n\n"
-        "• Ollama LLM Runner → ON\n"
-        "• Friday AI stack (Open WebUI + Brain + Qdrant) → ONLINE\n"
-        "• Friday Hands AI Agent Server → ONLINE\n"
-        "• Docker + Plandex DB + PostgreSQL + MySQL → ON\n"
-        "• Nginx + Cloudflare Tunnel → ON\n"
-        "• THP → madvise (optimized for large model allocations)\n"
-        "• CPU Governor → schedutil (balanced)\n"
-        "• Swappiness → 30");
+        "AI + Dev", "LLM + Friday AI stack + Vector DB + full dev stack online.", "#9b59b6", "🧠");
     aiDev.services = overlay(svcProgramming, boolMap({{"ollama.service", true}}));
     aiDev.processes = processes(true, false, false, true, true, false, false, true);
     out.insert(aiDev);
 
     ProfileConfig redTeam = profile(
-        "Red Team", "Offensive security lab. Stealth + IDS + Tor + Battleground lab.", "#ff1744", "🔴",
-        "RED TEAM MODE ACTIVE\n\n"
-        "• Tor Anonymizing Network → ON\n"
-        "• Fail2Ban Intrusion Prevention → ARMED\n"
-        "• Snort Network IDS/IPS → ARMED\n"
-        "• Shadow Sentinel + ShadowHub → DEPLOYED\n"
-        "• Battleground Lab (Juice Shop) → ONLINE\n"
-        "• MAC Address → RANDOMIZED\n"
-        "• Bluetooth + Avahi → KILLED (stealth)\n"
-        "• Cloudflare Tunnel → DISABLED (OPSEC protection)\n"
-        "• Docker + Containerd → ON (lab infra)\n"
-        "• Stealth Mode → ENABLED\n"
-        "• RAM Wipe on Exit → ARMED");
+        "Red Team", "Offensive security lab. Stealth + IDS + Tor + Battleground lab.", "#ff1744", "🔴");
     redTeam.services = boolMap({
         {"fail2ban.service", true}, {"snort.service", true}, {"openvpn.service", false},
         {"mysql.service", false}, {"postgresql@16-main.service", false},
@@ -363,15 +322,7 @@ ProfileMap defaultProfiles()
     out.insert(redTeam);
 
     ProfileConfig gameDev = profile(
-        "Game Dev", "MySQL + Nginx + Samba file sharing. Lean background.", "#e67e22", "🎨",
-        "GAME DEV MODE ACTIVE\n\n"
-        "• MySQL → ON (game assets/user db)\n"
-        "• Nginx → ON (preview builds)\n"
-        "• Samba File Sharing → ON (asset sharing)\n"
-        "• Docker / Containers → OFF (free resources)\n"
-        "• PostgreSQL + Heavy AI → OFF\n"
-        "• CPU Governor → schedutil (balanced)\n"
-        "• Swappiness → 30");
+        "Game Dev", "MySQL + Nginx + Samba file sharing. Lean background.", "#e67e22", "🎨");
     gameDev.services = boolMap({
         {"fail2ban.service", false}, {"snort.service", false}, {"openvpn.service", false},
         {"mysql.service", true}, {"postgresql@16-main.service", false},

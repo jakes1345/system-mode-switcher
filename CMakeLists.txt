@@ -36,6 +36,7 @@ add_library(citadel_core STATIC
     src/core/hubclient.cpp
     src/core/telemetry.cpp
     src/core/logger.cpp
+    src/core/livestate.cpp
 )
 target_include_directories(citadel_core PUBLIC src)
 target_link_libraries(citadel_core PUBLIC Qt6::Core Qt6::DBus Qt6::Network)

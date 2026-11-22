@@ -162,6 +162,7 @@ done < <(nvidia-smi --query-gpu=index,power.default_limit --format=csv,noheader,
     if (gpu == GpuVendor::Amd) {
         if (watts && *watts > 0)
             return sh(R"BASH(for card in /sys/class/drm/card[0-9]*; do
+    systemctl is-active -q lactd.service && break
     case "${card##*/}" in *-*) continue ;; esac
     [ "$(cat "$card/device/vendor" 2>/dev/null)" = 0x1002 ] || continue
     for f in "$card"/device/hwmon/hwmon*/power1_cap; do
@@ -177,6 +178,7 @@ done)BASH")
                 .arg(qint64(*watts) * 1000000)
                 .arg(*watts);
         return sh(R"BASH(for card in /sys/class/drm/card[0-9]*; do
+    systemctl is-active -q lactd.service && break
     case "${card##*/}" in *-*) continue ;; esac
     [ "$(cat "$card/device/vendor" 2>/dev/null)" = 0x1002 ] || continue
     for f in "$card"/device/hwmon/hwmon*/power1_cap; do
@@ -483,9 +485,15 @@ mountpoint -q /tmp/ephemeral_browsing || mount -t tmpfs -o size=2G,mode=1777,nos
 
     // GPU performance level (amdgpu) and gamescope priority
     if (t.gpuPerformance)
-        L << sh(R"BASH(echo "GPU_PERF: Setting AMD power_dpm_force_performance_level=high"
-amd_cards=""
+        L << sh(R"BASH(if systemctl is-active -q lactd.service; then
+    echo "GPU_PERF: LACT (lactd) owns the GPU clocks/power profile; Citadel leaves them alone"
+    amd_cards=""
+else
+    echo "GPU_PERF: AMD DPM manual + 3D_FULL_SCREEN power profile"
+    amd_cards=""
+fi
 for card in /sys/class/drm/card[0-9]*; do
+    systemctl is-active -q lactd.service && break
     case "${card##*/}" in *-*) continue ;; esac
     [ "$(cat "$card/device/vendor" 2>/dev/null)" = 0x1002 ] && [ -e "$card/device/power_dpm_force_performance_level" ] && amd_cards="$amd_cards $card"
 done
@@ -493,8 +501,22 @@ n=$(echo $amd_cards | wc -w)
 for card in $amd_cards; do
     [ "$n" -gt 1 ] && [ "$(cat "$card/device/boot_vga" 2>/dev/null)" = 1 ] && continue
     f=$card/device/power_dpm_force_performance_level
-    if [ "$(cat "$f")" = manual ]; then echo "GPU_PERF: ${card##*/} is in manual mode (LACT/CoreCtrl); left alone"; continue; fi
-    citadel_save "$f"; citadel_set high "$f" "${card##*/} DPM level" || true
+    if [ "$(cat "$f")" = manual ] && [ ! -e "$(citadel_statefile "$f")" ]; then
+        echo "GPU_PERF: ${card##*/} is in manual mode (LACT/CoreCtrl); left alone"; continue
+    fi
+    pm=$card/device/pp_power_profile_mode
+    idx=$(sed -n 's/^ *\([0-9]\+\) *3D_FULL_SCREEN.*/\1/p' "$pm" 2>/dev/null | head -n1)
+    if [ -z "$idx" ]; then
+        citadel_save "$f"; citadel_set high "$f" "${card##*/} DPM level" || true; continue
+    fi
+    citadel_save "$f"
+    ps=$(citadel_statefile "$pm")
+    [ -e "$ps" ] || sed -n 's/^ *\([0-9]\+\) *[A-Z_0-9]* *\*.*/\1/p' "$pm" | head -n1 > "$ps"
+    citadel_set manual "$f" "${card##*/} DPM level" || continue
+    citadel_write "$idx" "$pm" || true
+    cur=$(sed -n 's/^ *\([0-9]\+\) *[A-Z_0-9]* *\*.*/\1/p' "$pm" | head -n1)
+    [ "$cur" = "$idx" ] && echo "GPU_PERF: ${card##*/} power profile 3D_FULL_SCREEN ($idx)" \
+        || citadel_warn "${card##*/} power profile: wanted $idx, got $cur"
 done
 echo "Gamescope: Elevating priority..."
 for pid in $(pgrep -x 'gamescope|gamescope-wl'); do
@@ -503,7 +525,10 @@ for pid in $(pgrep -x 'gamescope|gamescope-wl'); do
     renice -n -10 -p "$pid" >/dev/null 2>&1 || citadel_warn "renice gamescope $pid"
 done)BASH");
     else
-        L << sh(R"BASH(for f in /sys/class/drm/card[0-9]*/device/power_dpm_force_performance_level; do citadel_restore "$f"; done
+        L << sh(R"BASH(for d in /sys/class/drm/card[0-9]*/device; do
+    citadel_restore "$d/pp_power_profile_mode"
+    citadel_restore "$d/power_dpm_force_performance_level"
+done
 for s in "$CITADEL_STATE"/nice-gs-*; do
     [ -e "$s" ] || continue
     pid=${s##*-}; read -r comm ni < "$s"

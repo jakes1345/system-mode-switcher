@@ -1,12 +1,14 @@
 // obsidian-citadel-cli — status, set and monitor from a terminal.
 #include "core/config.h"
 #include "core/hubclient.h"
+#include "core/livestate.h"
 #include "core/protocol.h"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QThread>
 #include <cstdio>
 
 using namespace citadel;
@@ -18,9 +20,11 @@ void err(const QString& s) { std::fputs(qPrintable(s + u'\n'), stderr); }
 
 int usage()
 {
-    out(QStringLiteral("usage: obsidian-citadel-cli {status|set <profile>|monitor}\n\n"
+    out(QStringLiteral("usage: obsidian-citadel-cli {status|set <profile>|verify|describe <profile>|monitor}\n\n"
                        "  status          active profile and service state\n"
                        "  set <profile>   switch profile (e.g. Gaming, Programming)\n"
+                       "  verify          read the kernel directly and check it against the active profile\n"
+                       "  describe <p>    what a profile turns on, turns off and leaves alone\n"
                        "  monitor         live telemetry (Ctrl+C to stop)"));
     return 2;
 }
@@ -56,6 +60,52 @@ int setProfile(const QString& name)
     if (!r.success && !r.output.isEmpty())
         out(r.output);
     return r.success ? 0 : 1;
+}
+
+int verify()
+{
+    QJsonObject result;
+    QString error;
+    QString active;
+    if (hubRequestSync(QStringLiteral("get_state"), {}, 15000, &result, &error))
+        active = proto::SystemState::fromJson(result).activeProfile;
+    const Config config = loadConfig();
+    const ProfileConfig* prof = active.isEmpty() ? nullptr : config.profiles.find(active);
+    out(QStringLiteral("Profile: %1   (values read from /sys and /proc, not from Citadel)\n")
+            .arg(prof ? prof->name : QStringLiteral("(none — showing live values only)")));
+    KernelProbe probe;
+    probe.sample(prof ? &prof->tweaks : nullptr);  // first pass primes the C-state counters
+    QThread::msleep(1000);
+    int bad = 0;
+    QString group;
+    for (const Knob& k : probe.sample(prof ? &prof->tweaks : nullptr)) {
+        if (k.group != group)
+            out(QStringLiteral("%1%2").arg(group.isEmpty() ? QString() : QStringLiteral("\n"), (group = k.group).toUpper()));
+        const char* mark = k.status == Knob::Status::Match      ? "  OK  "
+                           : k.status == Knob::Status::Mismatch ? " FAIL "
+                           : k.status == Knob::Status::Absent   ? "  --  "
+                                                                : "      ";
+        bad += k.status == Knob::Status::Mismatch;
+        out(QStringLiteral("[%1] %2 %3%4")
+                .arg(QString::fromLatin1(mark), k.label.leftJustified(26), k.live.isEmpty() ? QStringLiteral("n/a") : k.live,
+                     k.target.isEmpty() || k.status == Knob::Status::Match ? QString() : QStringLiteral("   (want %1)").arg(k.target)));
+    }
+    out(bad ? QStringLiteral("\n%1 setting(s) not as the profile wants.").arg(bad) : QStringLiteral("\nAll checked settings match."));
+    return bad ? 1 : 0;
+}
+
+int describe(const QString& name)
+{
+    const Config config = loadConfig();
+    const ProfileConfig* p = config.profiles.find(name);
+    if (!p) {
+        err(QStringLiteral("Unknown profile '%1'. Profiles: %2").arg(name, config.profiles.names().join(QStringLiteral(", "))));
+        return 1;
+    }
+    out(p->icon + u' ' + p->name);
+    for (const QString& line : describeProfile(*p, config.services))
+        out(QStringLiteral("  • ") + line);
+    return 0;
 }
 
 int monitor()
@@ -110,6 +160,10 @@ int main(int argc, char** argv)
         return status();
     if (cmd == u"set" && args.size() == 2)
         return setProfile(args[1]);
+    if (cmd == u"verify")
+        return verify();
+    if (cmd == u"describe" && args.size() == 2)
+        return describe(args[1]);
     if (cmd == u"monitor")
         return monitor();
     return usage();

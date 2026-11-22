@@ -1,6 +1,7 @@
 #include "tray.h"
 
 #include "core/hubclient.h"
+#include "core/livestate.h"
 #include "core/protocol.h"
 #include "notify.h"
 
@@ -79,7 +80,7 @@ void Tray::activate(const QString& name)
                    if (r.success) {
                        setActiveProfile(name);
                        notify(prof ? QStringLiteral("%1 %2 MODE").arg(prof->icon, prof->name.toUpper()) : name,
-                              prof && !prof->activationMessage.isEmpty() ? prof->activationMessage : r.message);
+                              prof ? describeProfile(*prof, m_config.services).mid(0, 3).join(u'\n') : r.message);
                    } else {
                        notify(QStringLiteral("Obsidian Citadel"), r.message);
                    }
