@@ -400,6 +400,13 @@ done)BASH");
     citadel_restore "$q/read_ahead_kb"
 done)BASH");
 
+    // Older releases held cpu_dma_latency from a detached shell; the hub holds it now, so retire that holder
+    L << sh(R"BASH(if [ -r "$CITADEL_STATE/cstate.pid" ]; then
+    pid=$(cat "$CITADEL_STATE/cstate.pid")
+    [ "$(cat /proc/$pid/comm 2>/dev/null)" = sleep ] && kill "$pid" 2>/dev/null
+    rm -f "$CITADEL_STATE/cstate.pid"
+fi)BASH");
+
     // Gaming latency knobs (TuneD latency-performance, CachyOS-Settings, GameMode); every one is saved and restored
     if (t.gpuPerformance)
         L << sh(R"BASH(echo "LATENCY: numa_balancing/timer_migration off, MGLRU on, KSM off, NVMe APST off"
