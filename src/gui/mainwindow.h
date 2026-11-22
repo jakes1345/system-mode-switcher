@@ -11,14 +11,16 @@
 class QLabel;
 class QPlainTextEdit;
 class QProgressBar;
+class QStackedWidget;
 class QPushButton;
 class QToolButton;
 
 namespace citadel::gui {
 
-class CoreGrid;
+class CoreMeter;
 class ProfileSidebar;
 class ServicePanel;
+class TuningPanel;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -41,6 +43,8 @@ protected:
 private:
     QWidget* buildHeader();
     QWidget* buildTelemetry();
+    QWidget* buildCenter();
+    void syncAppliedProfile();  // ask the hub which profile it actually applied
     QWidget* buildBottomBar();
     void setupShortcuts();
     void deleteProfile(const QString& name);
@@ -72,7 +76,9 @@ private:
     QLabel* m_pulseMem;
     QLabel* m_pulseNet;
     QLabel* m_heavyLoad;
-    CoreGrid* m_cores;
+    CoreMeter* m_cores;
+    TuningPanel* m_tuning;
+    QStackedWidget* m_centerStack;
     QProgressBar* m_diskBar;
     QProgressBar* m_progress;
     QPlainTextEdit* m_logView;

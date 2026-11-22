@@ -5,6 +5,7 @@
 #include "notify.h"
 #include "profilesidebar.h"
 #include "servicepanel.h"
+#include "tuningpanel.h"
 #include "widgets.h"
 
 #include <QCloseEvent>
@@ -21,8 +22,10 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QShortcut>
+#include <QStackedWidget>
 #include <QThread>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -36,7 +39,7 @@ constexpr int kConvergenceMs = 10000;  // after an apply, how long the switches 
 QString bar(int pct)
 {
     const int filled = qBound(0, pct / 10, 10);
-    return QString(filled, u'|') + QString(10 - filled, u'.');
+    return QString(filled, QChar(0x25B0)) + QString(10 - filled, QChar(0x25B1));
 }
 
 // Name + colour for a new profile; empty name = cancelled
@@ -105,7 +108,7 @@ MainWindow::MainWindow(const Config& config, QWidget* parent) : QMainWindow(pare
     m_sidebar = new ProfileSidebar(m_config.profiles, central);
     m_panel = new ServicePanel(m_config, central);
     grid->addWidget(m_sidebar, 0, 0, 2, 1);
-    grid->addWidget(m_panel, 0, 1);
+    grid->addWidget(buildCenter(), 0, 1);
     grid->addWidget(buildBottomBar(), 1, 1);
     grid->addWidget(buildTelemetry(), 0, 2, 2, 1);
     grid->setColumnStretch(1, 1);
@@ -123,6 +126,17 @@ MainWindow::MainWindow(const Config& config, QWidget* parent) : QMainWindow(pare
 
     setupShortcuts();
     m_panel->refreshSwitches([this] { detectActiveProfile(); });
+    syncAppliedProfile();
+}
+
+void MainWindow::syncAppliedProfile()
+{
+    hubRequest(this, QStringLiteral("get_state"), {}, 15000, [this](bool ok, const QJsonObject& result, const QString&) {
+        if (!ok)
+            return;
+        const QString applied = proto::SystemState::fromJson(result).activeProfile;
+        m_tuning->setProfile(applied.isEmpty() ? nullptr : m_config.profiles.find(applied));
+    });
 }
 
 // ── Building ────────────────────────────────────────────────────────────────
@@ -161,6 +175,51 @@ QWidget* MainWindow::buildHeader()
     return header;
 }
 
+QWidget* MainWindow::buildCenter()
+{
+    auto* box = new QWidget;
+    auto* v = new QVBoxLayout(box);
+    v->setContentsMargins(0, 0, 0, 0);
+    v->setSpacing(0);
+
+    auto* tabs = new QWidget;
+    tabs->setObjectName(QStringLiteral("centerTabs"));
+    tabs->setAttribute(Qt::WA_StyledBackground);
+    auto* h = new QHBoxLayout(tabs);
+    h->setContentsMargins(16, 10, 16, 0);
+    h->setSpacing(4);
+    m_centerStack = new QStackedWidget;
+    m_tuning = new TuningPanel;
+    auto* scroll = new QScrollArea;
+    scroll->setWidget(m_tuning);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    m_centerStack->addWidget(scroll);
+    m_centerStack->addWidget(m_panel);
+
+    QList<QPushButton*> buttons;
+    for (const QString& label : {QStringLiteral("TUNING  ·  LIVE KERNEL"), QStringLiteral("SERVICES")}) {
+        auto* b = new QPushButton(label);
+        b->setObjectName(QStringLiteral("centerTab"));
+        b->setCheckable(true);
+        b->setCursor(Qt::PointingHandCursor);
+        h->addWidget(b);
+        buttons << b;
+    }
+    h->addStretch(1);
+    for (int i = 0; i < buttons.size(); ++i)
+        connect(buttons[i], &QPushButton::clicked, this, [this, buttons, i] {
+            m_centerStack->setCurrentIndex(i);
+            for (int j = 0; j < buttons.size(); ++j)
+                buttons[j]->setChecked(j == i);
+        });
+    buttons[0]->setChecked(true);
+
+    v->addWidget(tabs);
+    v->addWidget(m_centerStack, 1);
+    return box;
+}
+
 QWidget* MainWindow::buildTelemetry()
 {
     auto* box = new QWidget;
@@ -171,21 +230,21 @@ QWidget* MainWindow::buildTelemetry()
     v->setContentsMargins(20, 20, 20, 20);
     v->setSpacing(6);
 
-    v->addWidget(makeLabel(QStringLiteral("TACTICAL PULSE"), "section-label", 2));
-    m_pulseCpu = makeLabel(QStringLiteral("CPU_LOAD: [..........] 0%"), "mono-meter", 1);
-    m_pulseMem = makeLabel(QStringLiteral("MEM_PRESSURE: [..........] 0%"), "mono-meter", 1);
-    m_pulseNet = makeLabel(QStringLiteral("NET_ENTROPY: 0.0 KB/s"), "mono-meter", 1);
+    v->addWidget(makeLabel(QStringLiteral("SYSTEM"), "section-label", 2));
+    m_pulseCpu = makeLabel(QStringLiteral("CPU   0%"), "mono-meter", 1);
+    m_pulseMem = makeLabel(QStringLiteral("RAM   0%"), "mono-meter", 1);
+    m_pulseNet = makeLabel(QStringLiteral("NET   0.0 KB/s"), "mono-meter", 1);
     m_heavyLoad = makeLabel(QString(), "heavy-load", 0.5);
     for (QLabel* l : {m_pulseCpu, m_pulseMem, m_pulseNet, m_heavyLoad})
         v->addWidget(l);
 
     v->addSpacing(20);
-    v->addWidget(makeLabel(QStringLiteral("HARDWARE NUCLEUS"), "section-label", 2));
-    m_cores = new CoreGrid(QThread::idealThreadCount(), box);
-    v->addWidget(m_cores, 0, Qt::AlignHCenter);
+    v->addWidget(makeLabel(QStringLiteral("CORES  ·  MHz  ·  LOAD"), "section-label", 2));
+    m_cores = new CoreMeter(box);
+    v->addWidget(m_cores);
 
     v->addSpacing(20);
-    v->addWidget(makeLabel(QStringLiteral("DISK FLOW PRESSURE"), "section-label", 2));
+    v->addWidget(makeLabel(QStringLiteral("DISK I/O PRESSURE"), "section-label", 2));
     m_diskBar = new QProgressBar;
     m_diskBar->setRange(0, 100);
     m_diskBar->setTextVisible(false);
@@ -513,6 +572,7 @@ void MainWindow::finishApply(bool ok)
         body = QStringLiteral("• ") + lines.join(QStringLiteral("\n• "));
         msg = QStringLiteral("✅ %1 %2 mode activated successfully.").arg(prof->icon, prof->name);
         emit profileApplied(prof->name);
+        syncAppliedProfile();
     } else if (ok) {
         body = QStringLiteral("Profile applied successfully.");
         msg = QStringLiteral("Done! Profile applied.");
@@ -538,9 +598,9 @@ void MainWindow::onPulse(const proto::TelemetryPulse& p)
     const int cpu = qBound(0, static_cast<int>(p.cpuTotal()), 100);
     const int mem = p.ramTotalBytes ? qBound(0, static_cast<int>(100.0 * p.ramUsedBytes / p.ramTotalBytes), 100) : 0;
     const double gib = 1024.0 * 1024 * 1024;
-    m_pulseCpu->setText(QStringLiteral("CPU_LOAD: [%1] %2%").arg(bar(cpu)).arg(cpu));
-    m_pulseMem->setText(QStringLiteral("MEM_PRESSURE: [%1] %2%").arg(bar(mem)).arg(mem));
-    m_pulseNet->setText(QStringLiteral("NET_ENTROPY: %1 KB/s").arg(p.netBytesPerSec / 1024, 0, 'f', 1));
+    m_pulseCpu->setText(QStringLiteral("CPU   %1  %2%").arg(bar(cpu)).arg(cpu));
+    m_pulseMem->setText(QStringLiteral("RAM   %1  %2%").arg(bar(mem)).arg(mem));
+    m_pulseNet->setText(QStringLiteral("NET   %1 KB/s").arg(p.netBytesPerSec / 1024, 0, 'f', 1));
     m_ramCpuLabel->setText(QStringLiteral("CPU: %1%  |  RAM: %2/%3 GB")
                                .arg(cpu)
                                .arg(p.ramUsedBytes / gib, 0, 'f', 1)
@@ -552,7 +612,7 @@ void MainWindow::onPulse(const proto::TelemetryPulse& p)
                             .arg(p.vramUsedBytes / gib, 0, 'f', 1)
                             .arg(p.vramTotalBytes / gib, 0, 'f', 1)
                             .arg(static_cast<int>(p.gpuPowerWatts)));
-    m_heavyLoad->setText(!p.topProcess.isEmpty() && cpu > 15 ? QStringLiteral("HEAVY_LOAD: ") + p.topProcess
+    m_heavyLoad->setText(!p.topProcess.isEmpty() && cpu > 15 ? QStringLiteral("TOP   ") + p.topProcess
                                                              : QString());
     m_cores->setLoads(p.coreUsage);
     m_diskBar->setValue(qBound(0, static_cast<int>(p.diskPressure), 100));

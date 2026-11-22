@@ -60,6 +60,7 @@ if(CITADEL_BUILD_GUI)
         src/gui/main.cpp
         src/gui/mainwindow.cpp
         src/gui/servicepanel.cpp
+        src/gui/tuningpanel.cpp
         src/gui/profilesidebar.cpp
         src/gui/widgets.cpp
         src/gui/tray.cpp
