@@ -104,7 +104,7 @@ void reap(QProcess* p)
 // Real command lines of the default host processes, and ones that only mention them
 const QHash<QString, QStringList> kHostPrograms{
     {QStringLiteral("ollama"),
-     {QStringLiteral("/home/jack/.local/bin/ollama serve"), QStringLiteral("ollama serve")}},
+     {QStringLiteral("/home/jack/.local/share/ollama/bin/ollama serve"), QStringLiteral("ollama serve")}},
     {QStringLiteral("friday-hands"),
      {QStringLiteral("/media/jack/New Volume/FRIDAY_AI/friday-hands/.venv/bin/python -m uvicorn"
                      " hands_server:app --host 127.0.0.1 --port 8102")}},

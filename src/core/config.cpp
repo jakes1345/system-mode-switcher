@@ -191,9 +191,8 @@ QList<ProcessConfig> defaultProcesses()
           "docker compose -f '/media/jack/New Volume/POI/docker-compose.yml' stop 2>/dev/null || docker compose -f "
           "'/home/jack/POI/docker-compose.yml' stop",
           "compose"),
-        P("ollama", "Ollama", "Local LLM runner (transient user unit)", R"(^([^ ]*/)?ollama serve( |$))",
-          "systemd-run --user --unit=citadel-ollama --collect /home/jack/.local/bin/ollama serve",
-          "systemctl --user stop citadel-ollama.service"),
+        P("ollama", "Ollama", "FRIDAY's model engine (user unit)", R"(^([^ ]*/)?ollama serve( |$))",
+          "systemctl --user start ollama.service", "systemctl --user stop ollama.service"),
     };
 }
 
