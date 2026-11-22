@@ -366,7 +366,8 @@ else
 fi)BASH")
                  .arg(q(cpus));
     } else {
-        L << sh(R"BASH(if [ -e "$CITADEL_STATE/shield" ]; then
+        L << sh(R"BASH(eff=$(cat /sys/fs/cgroup/system.slice/cpuset.cpus.effective 2>/dev/null)
+if [ -e "$CITADEL_STATE/shield" ] || { [ -n "$eff" ] && [ "$(citadel_expand "$eff")" != "$(citadel_expand "$(cat /sys/devices/system/cpu/online)")" ]; }; then
     for unit in system.slice init.scope; do
         systemctl set-property --runtime "$unit" AllowedCPUs= || citadel_warn "could not reset AllowedCPUs on $unit"
     done
@@ -378,7 +379,7 @@ if [ -r "$CITADEL_STATE/irq-affinity" ]; then
     done < "$CITADEL_STATE/irq-affinity"
     rm -f "$CITADEL_STATE/irq-affinity"
 fi
-if [ -e "$CITADEL_STATE/irqbalance" ]; then
+if [ -e "$CITADEL_STATE/irqbalance" ] || { [ "$(systemctl is-enabled irqbalance.service 2>/dev/null)" = enabled ] && ! systemctl is-active -q irqbalance.service; }; then
     systemctl start irqbalance.service || citadel_warn "could not restart irqbalance"
     rm -f "$CITADEL_STATE/irqbalance"
 fi)BASH");

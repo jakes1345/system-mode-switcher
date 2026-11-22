@@ -17,6 +17,8 @@ Environment="CITADEL_CONFIG=/home/jack/obsidian-citadel.toml"
 Environment="CITADEL_USER=jack"
 RuntimeDirectory=citadel
 RuntimeDirectoryMode=0755
+# Saved pre-tuning values live in /run/citadel/prev-state; keep them across hub restarts (they reset at boot, like sysfs)
+RuntimeDirectoryPreserve=yes
 Environment="CITADEL_LOG_DIR=/var/log/obsidian-citadel"
 LogsDirectory=obsidian-citadel
 Restart=always
