@@ -275,6 +275,9 @@ ProfileMap defaultProfiles()
 
     ProfileMap out;
 
+    // Neutral ground: undo every kernel tweak, touch no services
+    out.insert(profile("Balanced", "Stock desktop. Undoes all kernel tuning; services left as they are.", "#00d4ff", "⚖️"));
+
     ProfileConfig gaming = profile(
         "Gaming", "Maximum FPS. Kills everything non-essential (Docker, DBs, web servers).", "#e74c3c", "🎮");
     gaming.services = overlay(allOff, keepOn);

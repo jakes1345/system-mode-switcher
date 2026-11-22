@@ -1,6 +1,7 @@
 // Config, TOML, apply-script and process-detection tests.
 #include "core/applyscript.h"
 #include "core/config.h"
+#include "core/livestate.h"
 #include "core/probes.h"
 #include "core/protocol.h"
 #include "core/shell.h"
@@ -207,7 +208,7 @@ private slots:
         QVERIFY(c.profiles.find(QStringLiteral("Programming")));
         QVERIFY(!c.services.isEmpty());
         QVERIFY(c.loadError.isEmpty());
-        QCOMPARE(c.profiles.names().first(), QStringLiteral("Gaming"));
+        QCOMPARE(c.profiles.names().first(), QStringLiteral("Balanced"));
     }
 
     void malformedConfigFallsBackToDefaults()
@@ -375,7 +376,7 @@ private slots:
         for (const char* step : {"scaling_governor", "energy_performance_preference", "cpuset.cpus", "smp_affinity_list",
                                  "queue/scheduler", "drop_caches", "vm.dirty_ratio", "pcie_aspm", "power/control",
                                  "vm.swappiness", "transparent_hugepage/defrag", "ephemeral_browsing",
-                                 "max_user_watches", "power_dpm_force_performance_level", "cloned-mac-address random",
+                                 "max_user_watches", "power_dpm_force_performance_level", "802-3-ethernet.cloned-mac-address",
                                  "--to-ports 9040", "--dport 22", "rfkill block bluetooth", "oom_score_adj",
                                  "ionice -c 2"})
             QVERIFY2(s.contains(QLatin1String(step)), step);
@@ -609,6 +610,62 @@ private slots:
         QVERIFY(!ours.contains(static_cast<int>(bystander->processId())));
         reap(target);
         reap(bystander);
+    }
+
+    void liveStateHelpers()
+    {
+        QCOMPARE(selectedChoice(QStringLiteral("always [madvise] never")), QStringLiteral("madvise"));
+        QCOMPARE(selectedChoice(QStringLiteral(" performance\n")), QStringLiteral("performance"));
+        QCOMPARE(expandCpuList(QStringLiteral("0-3,8,10-11")), (QList<int>{0, 1, 2, 3, 8, 10, 11}));
+        QVERIFY(expandCpuList(QString()).isEmpty());
+    }
+
+    void kernelProbeComparesAgainstProfile()
+    {
+        QTemporaryDir root;
+        auto put = [&](const QString& rel, const QByteArray& v) {
+            QDir().mkpath(QFileInfo(root.path() + rel).path());
+            QFile f(root.path() + rel);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(v);
+        };
+        put(QStringLiteral("/sys/devices/system/cpu/online"), "0-3\n");
+        put(QStringLiteral("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"), "performance\n");
+        put(QStringLiteral("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"), "performance powersave\n");
+        put(QStringLiteral("/sys/kernel/mm/transparent_hugepage/enabled"), "always madvise [never]\n");
+        put(QStringLiteral("/proc/sys/vm/swappiness"), "60\n");
+        put(QStringLiteral("/sys/fs/cgroup/system.slice/cpuset.cpus.effective"), "0-2\n");
+
+        const Config c = loadConfig(QStringLiteral("/nonexistent/path.toml"));
+        const ProfileConfig* gaming = c.profiles.find(QStringLiteral("Gaming"));
+        QVERIFY(gaming);
+        KernelProbe probe(root.path());
+        QHash<QString, Knob> by;
+        for (const Knob& k : probe.sample(&gaming->tweaks))
+            by.insert(k.label, k);
+        QCOMPARE(by.value(QStringLiteral("Governor")).status, Knob::Status::Match);
+        QCOMPARE(by.value(QStringLiteral("Transparent hugepages")).status, Knob::Status::Match);
+        QCOMPARE(by.value(QStringLiteral("Swappiness")).status, Knob::Status::Mismatch);  // Gaming wants 10
+        QCOMPARE(by.value(QStringLiteral("Core shielding")).status, Knob::Status::Match);
+        QCOMPARE(probe.shieldedCpus(), QList<int>{3});
+        QCOMPARE(by.value(QStringLiteral("NUMA balancing")).status, Knob::Status::Absent);
+
+        // No profile: nothing is judged
+        for (const Knob& k : probe.sample(nullptr))
+            QVERIFY(k.status == Knob::Status::Neutral || k.status == Knob::Status::Absent);
+    }
+
+    void describeProfileListsWhatItTouches()
+    {
+        const Config c = loadConfig(QStringLiteral("/nonexistent/path.toml"));
+        const QString gaming = describeProfile(*c.profiles.find(QStringLiteral("Gaming")), c.services).join(u'\n');
+        QVERIFY(gaming.contains(QStringLiteral("governor performance")));
+        QVERIFY(gaming.contains(QStringLiteral("Stops: ")));
+        QVERIFY(!gaming.contains(QStringLiteral("schedutil")));
+        const QString balanced = describeProfile(*c.profiles.find(QStringLiteral("Balanced")), c.services).join(u'\n');
+        QVERIFY(balanced.contains(QStringLiteral("Leaves alone: ")));
+        QVERIFY(!balanced.contains(QStringLiteral("Starts: ")));
+        QVERIFY(!balanced.contains(QStringLiteral("Stops: ")));
     }
 };
 

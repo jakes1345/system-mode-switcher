@@ -538,16 +538,18 @@ done)BASH");
 
     // Network stealth: MAC, transparent Tor routing, SSH reject, Bluetooth radio
     if (t.stealthMode) {
-        L << sh(R"BASH(echo "STEALTH_MODE ACTIVE: Randomizing MAC..."
-for dev in $(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi"{print $1}'); do
+        L << sh(R"BASH(echo "STEALTH_MODE ACTIVE: Randomizing MAC on every Wi-Fi and Ethernet link..."
+while IFS=: read -r dev type; do
+    case "$type" in wifi) prop=802-11-wireless.cloned-mac-address ;; ethernet) prop=802-3-ethernet.cloned-mac-address ;; *) continue ;; esac
     conn=$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)
     [ -n "$conn" ] || continue
     if ! grep -qF "$conn"$'\t' "$CITADEL_STATE/mac" 2>/dev/null; then
-        printf '%s\t%s\n' "$conn" "$(nmcli -g 802-11-wireless.cloned-mac-address connection show "$conn" 2>/dev/null)" >> "$CITADEL_STATE/mac"
+        printf '%s\t%s\t%s\n' "$conn" "$prop" "$(nmcli -g "$prop" connection show "$conn" 2>/dev/null)" >> "$CITADEL_STATE/mac"
     fi
-    nmcli connection modify "$conn" 802-11-wireless.cloned-mac-address random || { citadel_warn "MAC randomisation failed on $dev"; continue; }
-    nmcli device disconnect "$dev" >/dev/null 2>&1; nmcli device connect "$dev" >/dev/null 2>&1 || citadel_warn "$dev did not reconnect"
-done
+    nmcli connection modify "$conn" "$prop" random || { citadel_warn "MAC randomisation failed on $dev"; continue; }
+    nmcli connection up "$conn" >/dev/null 2>&1 || citadel_warn "$dev did not reconnect"
+    echo "STEALTH_MODE: $dev ($type) now $(cat /sys/class/net/$dev/address 2>/dev/null)"
+done < <(nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
 echo "Network: Transparent Tor Routing..."
 tor_uid=$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || id -u _tor 2>/dev/null)
 if [ -z "$tor_uid" ] || ! ss -ltnpH 'sport = :9040' 2>/dev/null | grep -q '"tor"' || ! ss -lunpH 'sport = :5353' 2>/dev/null | grep -q '"tor"'; then
@@ -563,8 +565,10 @@ if ! rfkill list bluetooth 2>/dev/null | grep -q 'Soft blocked: yes'; then touch
 rfkill block bluetooth 2>/dev/null || true)BASH");
     } else {
         L << sh(R"BASH(if [ -r "$CITADEL_STATE/mac" ]; then
-    while IFS=$'\t' read -r conn prev; do
-        nmcli connection modify "$conn" 802-11-wireless.cloned-mac-address "$prev" 2>/dev/null || citadel_warn "could not restore MAC setting of '$conn'"
+    while IFS=$'\t' read -r conn prop prev; do
+        case "$prop" in 802-*) ;; *) prev=$prop; prop=802-11-wireless.cloned-mac-address ;; esac  # pre-Ethernet state files
+        nmcli connection modify "$conn" "$prop" "$prev" 2>/dev/null || { citadel_warn "could not restore MAC setting of '$conn'"; continue; }
+        nmcli connection up "$conn" >/dev/null 2>&1 || citadel_warn "'$conn' did not reconnect with its real MAC"
     done < "$CITADEL_STATE/mac"
     rm -f "$CITADEL_STATE/mac"
 fi
