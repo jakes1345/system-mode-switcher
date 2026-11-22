@@ -45,6 +45,7 @@ public:
     using Runner = std::function<ApplyResult(const QString& script)>;
 
     explicit Reconciler(const Config& config, QObject* parent = nullptr);
+    ~Reconciler() override;
 
     // Swappable for tests
     void setPlanner(Planner p) { m_planner = std::move(p); }
@@ -70,6 +71,9 @@ public slots:
 
 private:
     QString buildScript(const ProfileConfig& profile, const DriftPlan& plan, bool full) const;
+    void holdCstateLatency(bool hold);
+
+    int m_latencyFd = -1;  // open /dev/cpu_dma_latency: 0us requirement blocks deep C-states while held
 
     Config m_config;
     std::optional<ProfileConfig> m_desired;  // idle until setProfile

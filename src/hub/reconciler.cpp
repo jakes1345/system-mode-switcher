@@ -6,6 +6,8 @@
 #include <QMutexLocker>
 #include <QThread>
 #include <algorithm>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace citadel {
 
@@ -93,6 +95,35 @@ QString Reconciler::buildScript(const ProfileConfig& profile, const DriftPlan& p
     return buildApplyScript(req);
 }
 
+Reconciler::~Reconciler()
+{
+    holdCstateLatency(false);
+}
+
+void Reconciler::holdCstateLatency(bool hold)
+{
+    if (!hold) {
+        if (m_latencyFd >= 0) {
+            ::close(m_latencyFd);
+            m_latencyFd = -1;
+            log::info(QStringLiteral("Reconciler"), QStringLiteral("cpu_dma_latency released"));
+        }
+        return;
+    }
+    if (m_latencyFd >= 0)
+        return;
+    const int fd = ::open("/dev/cpu_dma_latency", O_WRONLY | O_CLOEXEC);
+    const qint32 zero = 0;
+    if (fd < 0 || ::write(fd, &zero, sizeof zero) != static_cast<ssize_t>(sizeof zero)) {
+        log::warn(QStringLiteral("Reconciler"), QStringLiteral("cpu_dma_latency unavailable: deep C-states stay allowed"));
+        if (fd >= 0)
+            ::close(fd);
+        return;
+    }
+    m_latencyFd = fd;
+    log::info(QStringLiteral("Reconciler"), QStringLiteral("cpu_dma_latency=0 held: deep C-states blocked"));
+}
+
 ApplyResult Reconciler::setProfile(const ProfileConfig& profile, const Config& config)
 {
     Q_ASSERT(QThread::currentThread() == thread());
@@ -110,6 +141,7 @@ ApplyResult Reconciler::setProfile(const ProfileConfig& profile, const Config& c
                                                 .arg(profile.name)
                                                 .arg(p.keys().size()));
     ApplyResult r = m_runner(script);
+    holdCstateLatency(profile.tweaks.gpuPerformance);
     if (r.ok)
         log::info(QStringLiteral("Reconciler"), QStringLiteral("Profile '%1' applied.").arg(profile.name));
     else
