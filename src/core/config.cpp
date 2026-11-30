@@ -191,6 +191,9 @@ QList<ProcessConfig> defaultProcesses()
           "docker compose -f '/media/jack/New Volume/POI/docker-compose.yml' stop 2>/dev/null || docker compose -f "
           "'/home/jack/POI/docker-compose.yml' stop",
           "compose"),
+        P("local-llm", "Local LLM (Qwen 35B)", "llama.cpp server on :8081 (user unit, ~24 GB RAM)",
+          R"(^([^ ]*/)?llama-server( |$))", "systemctl --user start local-llm.service",
+          "systemctl --user stop local-llm.service"),
         P("ollama", "Ollama", "FRIDAY's model engine (user unit)", R"(^([^ ]*/)?ollama serve( |$))",
           "systemctl --user start ollama.service", "systemctl --user stop ollama.service"),
     };
@@ -213,9 +216,10 @@ BoolMap overlay(BoolMap base, const BoolMap& top)
     return base;
 }
 
-BoolMap processes(bool hands, bool friday, bool poi, bool ollama)
+BoolMap processes(bool hands, bool friday, bool poi, bool ollama, bool llm)
 {
-    return boolMap({{"friday-hands", hands}, {"compose-friday-ai", friday}, {"compose-poi", poi}, {"ollama", ollama}});
+    return boolMap({{"friday-hands", hands}, {"compose-friday-ai", friday}, {"compose-poi", poi}, {"ollama", ollama},
+                    {"local-llm", llm}});
 }
 
 ProfileConfig profile(const char* name, const char* desc, const char* color, const char* icon)
@@ -261,7 +265,7 @@ ProfileMap defaultProfiles()
     ProfileConfig gaming = profile(
         "Gaming", "Maximum FPS. Kills everything non-essential (Docker, DBs, web servers).", "#e74c3c", "🎮");
     gaming.services = overlay(allOff, keepOn);
-    gaming.processes = processes(false, false, false, false);
+    gaming.processes = processes(false, false, false, false, false);
     gaming.tweaks.swappiness = 10;
     gaming.tweaks.compositorUnredirect = true;
     gaming.tweaks.gpuPerformance = true;
@@ -276,13 +280,13 @@ ProfileMap defaultProfiles()
     ProfileConfig programming = profile(
         "Programming", "Full dev stack: Docker, MySQL, PostgreSQL, Nginx + PHP, Samba, Cloudflare Tunnel. AI off.", "#2ecc71", "💻");
     programming.services = svcProgramming;
-    programming.processes = processes(false, false, false, false);
+    programming.processes = processes(false, false, false, false, false);
     out.insert(programming);
 
     ProfileConfig aiDev = profile(
-        "AI + Dev", "Full dev stack + Ollama + Friday AI stack (WebUI, Brain, Qdrant) + Friday Hands.", "#9b59b6", "🧠");
+        "AI + Dev", "Full dev stack + local Qwen LLM + Ollama + Friday AI stack (WebUI, Brain, Qdrant) + Friday Hands.", "#9b59b6", "🧠");
     aiDev.services = svcProgramming;
-    aiDev.processes = processes(true, true, false, true);
+    aiDev.processes = processes(true, true, false, true, true);
     out.insert(aiDev);
 
     ProfileConfig redTeam = profile(
@@ -299,7 +303,7 @@ ProfileMap defaultProfiles()
         {"tailscaled.service", false}, {"bluetooth.service", false},
         {"ModemManager.service", false}, {"lactd.service", true},
     });
-    redTeam.processes = processes(false, false, false, false);
+    redTeam.processes = processes(false, false, false, false, false);
     redTeam.tweaks.stealthMode = true;
     redTeam.tweaks.clearRamOnExit = true;
     out.insert(redTeam);
@@ -318,7 +322,7 @@ ProfileMap defaultProfiles()
         {"tailscaled.service", true}, {"bluetooth.service", true},
         {"ModemManager.service", false}, {"lactd.service", true},
     });
-    gameDev.processes = processes(false, false, false, false);
+    gameDev.processes = processes(false, false, false, false, false);
     out.insert(gameDev);
 
     return out;

@@ -245,6 +245,7 @@ private slots:
         QTemporaryDir run(QStringLiteral("/tmp/citadel-test-XXXXXX"));
         const QString sock = run.filePath(QStringLiteral("run/hub.sock"));
         qputenv("CITADEL_HUB_SOCKET", sock.toUtf8());
+        qputenv("CITADEL_STATE_DIR", run.filePath(QStringLiteral("state")).toUtf8());
 
         const QString userCfg = m_tmp.filePath(QStringLiteral("none.toml"));
         QThread thread;
@@ -311,6 +312,12 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(done, 5000);
         QCOMPARE(state.activeProfile, QStringLiteral("Gaming"));
 
+        // The request is remembered for the next start
+        QFile last(run.filePath(QStringLiteral("state/last-profile.json")));
+        QVERIFY(last.open(QIODevice::ReadOnly));
+        QCOMPARE(QJsonDocument::fromJson(last.readAll()).object().value(QStringLiteral("profile_name")).toString(),
+                 QStringLiteral("Gaming"));
+
         // Unknown profile is a normal, unsuccessful result
         done = false;
         hubRequest(this, QStringLiteral("set_profile"), {{QStringLiteral("profile_name"), QStringLiteral("Nope")}}, 5000,
@@ -346,6 +353,28 @@ private slots:
 
         thread.quit();
         thread.wait();
+
+        // A fresh hub (after a reboot) re-applies it without any client
+        QThread thread2;
+        auto* rec2 = new Reconciler(Config{});
+        HubServer server2(userCfg, QStringLiteral("/nonexistent/citadel.toml"), rec2);
+        rec2->adoptConfig(server2.config());
+        QStringList scripts2;
+        rec2->setPlanner([](const ProfileConfig&, const Config&) { return DriftPlan(); });
+        rec2->setRunner([&scripts2](const QString& s) {
+            scripts2 << s;
+            return ApplyResult{true, QStringLiteral("RECONCILE_SUCCESS")};
+        });
+        rec2->moveToThread(&thread2);
+        connect(&thread2, &QThread::finished, rec2, &QObject::deleteLater);
+        thread2.start();
+        server2.restoreLastProfile();
+        QTRY_COMPARE_WITH_TIMEOUT(scripts2.size(), 1, 10000);
+        QVERIFY(scripts2.first().contains(QLatin1String("vm.swappiness=10")));
+        QTRY_VERIFY_WITH_TIMEOUT(rec2->desired() && rec2->desired()->name == u"Gaming", 5000);
+        thread2.quit();
+        thread2.wait();
+        qunsetenv("CITADEL_STATE_DIR");
         qunsetenv("CITADEL_HUB_SOCKET");
     }
 

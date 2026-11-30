@@ -67,6 +67,7 @@ int main(int argc, char** argv)
         return 1;
     }
     log::info(QStringLiteral("Hub"), QStringLiteral("citadel-hub %1 listening on %2").arg(QStringLiteral(CITADEL_VERSION), sock));
+    server.restoreLastProfile();
 
     const int rc = app.exec();
     recThread.quit();

@@ -135,7 +135,15 @@ void MainWindow::syncAppliedProfile()
         if (!ok)
             return;
         const QString applied = proto::SystemState::fromJson(result).activeProfile;
-        m_tuning->setProfile(applied.isEmpty() ? nullptr : m_config.profiles.find(applied));
+        const ProfileConfig* prof = applied.isEmpty() ? nullptr : m_config.profiles.find(applied);
+        m_tuning->setProfile(prof);
+        // The banner is the hub's word, not a guess from which services happen to run
+        if (prof) {
+            updateModeBanner(*prof);
+        } else {
+            m_modeBanner->setText(QStringLiteral("NO MODE APPLIED"));
+            m_modeBanner->setStyleSheet(QString());
+        }
     });
 }
 
@@ -374,7 +382,6 @@ void MainWindow::selectProfile(const QString& name)
     m_panel->applyProfile(*prof);
     m_activeProfile = name;
     m_sidebar->setActiveProfile(name);
-    updateModeBanner(*prof);
     log(QStringLiteral("Profile '%1' selected — click Apply to activate.").arg(name));
 }
 
@@ -461,11 +468,12 @@ void MainWindow::detectActiveProfile()
             if (m_panel->processSwitchState(id, &found) != want && found)
                 match = false;
         }
+        if (match && (prof.services.isEmpty() && prof.processes.isEmpty()))
+            continue;  // touches no services, so it "matches" any state
         if (match) {
             m_activeProfile = prof.name;
             m_sidebar->setActiveProfile(prof.name);
-            updateModeBanner(prof);
-            log(QStringLiteral("Detected active profile: %1").arg(prof.name));
+            log(QStringLiteral("Services match profile: %1").arg(prof.name));
             return;
         }
     }
@@ -515,9 +523,13 @@ void MainWindow::onApply()
     hubRequest(this, QStringLiteral("set_profile"), params, 180000,
                [this, d](bool ok, const QJsonObject& result, const QString& error) {
                    bool success = false;
+                   QStringList failed;
                    if (ok) {
                        const proto::ProfileResponse r = proto::ProfileResponse::fromJson(result);
                        log(QStringLiteral("Hub Response: ") + r.message);
+                       for (const QString& line : r.output.split(u'\n'))
+                           if (line.startsWith(QStringLiteral("FAILED: ")))
+                               failed << line.mid(8);
                        if (!r.success && !r.output.isEmpty())
                            log(r.output);
                        success = r.success;
@@ -532,11 +544,11 @@ void MainWindow::onApply()
                        if (gpuVendor() == GpuVendor::Nvidia)
                            setNvidiaGpuMode(d.gpuPerf, nullptr);
                    }
-                   finishApply(success);
+                   finishApply(success, failed);
                });
 }
 
-void MainWindow::finishApply(bool ok)
+void MainWindow::finishApply(bool ok, const QStringList& failedSteps)
 {
     m_applying = false;
     m_applyBtn->setEnabled(true);
@@ -563,6 +575,7 @@ void MainWindow::finishApply(bool ok)
         m_panel->refreshSwitches([this] { detectActiveProfile(); });
     }
 
+    syncAppliedProfile();
     const ProfileConfig* prof = m_config.profiles.find(m_activeProfile);
     QString title = QStringLiteral("Obsidian Citadel"), body, msg;
     if (ok && prof) {
@@ -572,10 +585,16 @@ void MainWindow::finishApply(bool ok)
         body = QStringLiteral("• ") + lines.join(QStringLiteral("\n• "));
         msg = QStringLiteral("✅ %1 %2 mode activated successfully.").arg(prof->icon, prof->name);
         emit profileApplied(prof->name);
-        syncAppliedProfile();
     } else if (ok) {
         body = QStringLiteral("Profile applied successfully.");
         msg = QStringLiteral("Done! Profile applied.");
+    } else if (prof && !failedSteps.isEmpty()) {
+        // The hub runs every step; one failing doesn't undo the others
+        title = QStringLiteral("%1 %2 MODE — %3 step(s) failed").arg(prof->icon, prof->name.toUpper()).arg(failedSteps.size());
+        body = QStringLiteral("Everything else was applied. Failed: ") + failedSteps.join(QStringLiteral(", "));
+        msg = QStringLiteral("⚠️ %1 applied except: %2").arg(prof->name, failedSteps.join(QStringLiteral(", ")));
+        if (!m_logToggle->isChecked())
+            m_logToggle->setChecked(true);
     } else {
         body = QStringLiteral("Failed to apply profile. Check the log console.");
         msg = QStringLiteral("❌ Failed to apply profile.");

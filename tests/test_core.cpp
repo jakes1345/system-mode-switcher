@@ -103,6 +103,8 @@ void reap(QProcess* p)
 
 // Real command lines of the default host processes, and ones that only mention them
 const QHash<QString, QStringList> kHostPrograms{
+    {QStringLiteral("local-llm"),
+     {QStringLiteral("./llama-server -m /media/jack/Liunux/personal ai/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf -ngl 99 --port 8081")}},
     {QStringLiteral("ollama"),
      {QStringLiteral("/home/jack/.local/share/ollama/bin/ollama serve"), QStringLiteral("ollama serve")}},
     {QStringLiteral("friday-hands"),
@@ -117,6 +119,7 @@ const QStringList kBystanders{
     QStringLiteral("bash -c python3 -m shadowcypher.core.hub"),
     QStringLiteral("/home/jack/.local/bin/ollama run llama3"),
     QStringLiteral("nvim ollama serve notes.md"),
+    QStringLiteral("tail -f /var/log/llama-server.log"),
 };
 
 }  // namespace

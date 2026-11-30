@@ -85,7 +85,7 @@ citadel_game_pids() {
     {
         pgrep -x 'steam|steamwebhelper|reaper|pressure-vessel-wrap|gamescope|gamescope-wl|wineserver|wine64-preload|wine-preload'
         for p in /proc/[0-9]*; do
-            tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qE '^(SteamAppId|SteamGameId|STEAM_COMPAT_APP_ID)=[1-9]' && echo "${p#/proc/}"
+            { tr '\0' '\n' < "$p/environ"; } 2>/dev/null | grep -qE '^(SteamAppId|SteamGameId|STEAM_COMPAT_APP_ID)=[1-9]' && echo "${p#/proc/}"
         done
     } | sort -un | while read -r pid; do
         { [ "$pid" = "$$" ] || [ "$pid" = "$PPID" ]; } && continue

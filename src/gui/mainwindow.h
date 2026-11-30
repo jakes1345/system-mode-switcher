@@ -51,7 +51,7 @@ private:
     void saveProfile();
     void detectActiveProfile();
     void onApply();
-    void finishApply(bool ok);
+    void finishApply(bool ok, const QStringList& failedSteps = {});
     void updateModeBanner(const ProfileConfig& p);
     void onPulse(const proto::TelemetryPulse& p);
     void onHubConnected(bool connected);

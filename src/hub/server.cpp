@@ -240,12 +240,43 @@ void HubServer::handle(QLocalSocket* sock, const QJsonObject& req)
         send(sock, proto::errorReply(id, QStringLiteral("unknown method '%1'").arg(method)));
 }
 
+namespace {
+
+QString lastProfilePath()
+{
+    const QString dir = qEnvironmentVariable("CITADEL_STATE_DIR", QStringLiteral("/var/lib/obsidian-citadel"));
+    return dir + QStringLiteral("/last-profile.json");
+}
+
+}  // namespace
+
 void HubServer::handleSetProfile(QLocalSocket* sock, int id, const QJsonObject& params)
+{
+    QPointer<QLocalSocket> guard(sock);
+    applyProfile(params, [guard, id](const proto::ProfileResponse& r) { send(guard, proto::okReply(id, r.toJson())); });
+}
+
+void HubServer::restoreLastProfile()
+{
+    QFile f(lastProfilePath());
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject params = QJsonDocument::fromJson(f.readAll()).object();
+    if (params.isEmpty())
+        return;
+    log::info(QStringLiteral("Hub"), QStringLiteral("Restoring last profile '%1' after start")
+                                         .arg(params.value(QStringLiteral("profile_name")).toString()));
+    applyProfile(params, [](const proto::ProfileResponse& r) { log::info(QStringLiteral("Hub"), r.message); });
+}
+
+void HubServer::applyProfile(const QJsonObject& params, std::function<void(const proto::ProfileResponse&)> done)
 {
     reloadConfigIfChanged();
     const QJsonValue nameValue = params.value(QStringLiteral("profile_name"));
     if (!nameValue.isString() && !nameValue.isUndefined()) {
-        send(sock, proto::errorReply(id, QStringLiteral("profile_name must be a string")));
+        proto::ProfileResponse r;
+        r.message = QStringLiteral("profile_name must be a string");
+        done(r);
         return;
     }
     const QString name = nameValue.toString();
@@ -260,18 +291,25 @@ void HubServer::handleSetProfile(QLocalSocket* sock, int id, const QJsonObject& 
         proto::ProfileResponse r;
         r.message = notes.join(QStringLiteral("; "));
         r.appliedAt = QDateTime::currentSecsSinceEpoch();
-        send(sock, proto::okReply(id, r.toJson()));
+        done(r);
         return;
     }
 
-    // Runs the apply to completion on the reconciler thread, so the client gets the real result
+    // Remember the request, not the resolved profile: it is re-resolved against the config at restore time
+    const QString statePath = lastProfilePath();
+    QDir().mkpath(QFileInfo(statePath).path());
+    QFile state(statePath);
+    if (!state.open(QIODevice::WriteOnly | QIODevice::Truncate)
+        || state.write(QJsonDocument(params).toJson(QJsonDocument::Compact)) < 0)
+        log::warn(QStringLiteral("Hub"), QStringLiteral("could not save %1; the profile won't survive a reboot").arg(statePath));
+
+    // Runs the apply to completion on the reconciler thread, so the caller gets the real result
     const Config config = m_config;
     const ProfileConfig prof = *profile;
-    QPointer<QLocalSocket> guard(sock);
     Reconciler* rec = m_reconciler;
-    QMetaObject::invokeMethod(rec, [this, rec, prof, config, notes, guard, id] {
+    QMetaObject::invokeMethod(rec, [this, rec, prof, config, notes, done] {
         const ApplyResult result = rec->setProfile(prof, config);
-        QMetaObject::invokeMethod(this, [prof, notes, guard, id, result] {
+        QMetaObject::invokeMethod(this, [prof, notes, done, result] {
             proto::ProfileResponse r;
             r.success = result.ok;
             r.appliedAt = QDateTime::currentSecsSinceEpoch();
@@ -281,7 +319,7 @@ void HubServer::handleSetProfile(QLocalSocket* sock, int id, const QJsonObject& 
             if (!notes.isEmpty())
                 r.message += QStringLiteral(" (%1)").arg(notes.join(QStringLiteral("; ")));
             r.output = result.output.right(kMaxOutput);
-            send(guard, proto::okReply(id, r.toJson()));
+            done(r);
         }, Qt::QueuedConnection);
     }, Qt::QueuedConnection);
 }
