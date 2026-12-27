@@ -67,7 +67,7 @@ The kernel and hardware steps of a full apply are in `appendTuning()` in [`src/c
   ```
 - A system tray that supports StatusNotifierItem or XEmbed, for the tray icon
 - `fonts-noto-color-emoji` for the profile icons
-- Optional: `nvidia-smi` or `lact` for GPU control, NetworkManager for MAC randomization, Tor for the Red Team profile
+- Optional: `nvidia-smi` or `lact` for GPU control, NetworkManager for MAC randomization, Tor for the Red Team profile (the installer opens the two local ports it needs)
 
 ## Installing
 
@@ -78,6 +78,8 @@ sudo ./install.sh
 ```
 
 `install.sh` builds the binaries (as your user) and installs them to `/opt/obsidian-citadel/bin`, owned by root, with `obsidian-citadel` and `obsidian-citadel-cli` linked into `/usr/local/bin`. It removes what the Python version installed there, installs the desktop entry, icons and PolicyKit policy, fills in your user name in [`citadel-hub.service`](internal/systemd/citadel-hub.service), and enables and starts the hub. Launch **Obsidian Citadel** from your app menu.
+
+If Tor is installed, the installer adds `TransPort 127.0.0.1:9040` and `DNSPort 127.0.0.1:5353` to `/etc/tor/torrc` for Red Team, unless they are already there; it changes nothing else in that file and stops if Tor would reject the result. Installed Tor later? Run `sudo /opt/obsidian-citadel/bin/citadel-tor-setup`.
 
 The hub runs that copy, not your checkout: re-run `sudo ./install.sh` after changing the source. Hub logs go to `/var/log/obsidian-citadel/citadel.log` and the journal (`journalctl -u citadel-hub`).
 

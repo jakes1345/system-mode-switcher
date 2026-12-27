@@ -64,6 +64,9 @@ install -m 644 -o root -g root "$SCRIPT_DIR/internal/systemd/citadel-hub.service
 sed -i -e "s|CITADEL_CONFIG=.*\"|CITADEL_CONFIG=$REAL_HOME/obsidian-citadel.toml\"|" \
        -e "s|CITADEL_USER=.*\"|CITADEL_USER=$REAL_USER\"|" /etc/systemd/system/citadel-hub.service
 
+# Before the hub starts: it may go straight back to Red Team
+"$APP_DIR/bin/citadel-tor-setup" || echo "  Red Team mode won't work until Tor is set up; everything else does."
+
 echo "[4/5] Starting the hub..."
 systemctl daemon-reload 2>/dev/null || true
 systemctl enable citadel-hub.service 2>/dev/null || true

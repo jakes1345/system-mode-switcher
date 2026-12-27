@@ -13,6 +13,7 @@
 #include <QJsonDocument>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QtTest>
@@ -241,6 +242,20 @@ esac)BASH")},
         };
     }
 };
+
+QByteArray readRaw(const QString& path)
+{
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+}
+
+QString torSetupScript() { return QStringLiteral(CITADEL_SOURCE_DIR "/internal/deploy/setup_tor.sh"); }
+
+// The installers' Tor step on a config of our own, never the one in /etc
+BashRun torSetup(const QString& torrc, const QHash<QString, QString>& fakes, const QHash<QString, QString>& env = {})
+{
+    return runWithFakes(QStringLiteral("bash %1 %2 /dev/null").arg(shellQuote(torSetupScript()), shellQuote(torrc)), fakes, env);
+}
 
 int indexOfLine(const QStringList& lines, const char* part)
 {
@@ -559,6 +574,98 @@ private slots:
         if (!out.contains("ok  ") && !out.contains("FAIL"))
             QSKIP(qPrintable(QStringLiteral("no private network here: ") + QString::fromUtf8(out).trimmed()));
         QVERIFY2(ended && p.exitCode() == 0, out.constData());
+    }
+
+    // ── Tor's ports, set up by the installers ───────────────────────────────
+
+    void torSetupAddsOnlyMissingPorts_data()
+    {
+        QTest::addColumn<QByteArray>("before");
+        QTest::addColumn<QStringList>("added");  // no entries: the file must not change
+        QTest::addColumn<bool>("ok");
+        const QString trans = QStringLiteral("TransPort 127.0.0.1:9040"), dns = QStringLiteral("DNSPort 127.0.0.1:5353");
+        QTest::newRow("neither") << QByteArray("SocksPort 0\n") << QStringList{trans, dns} << true;
+        QTest::newRow("no newline at the end") << QByteArray("SocksPort 0") << QStringList{trans, dns} << true;
+        QTest::newRow("both") << QByteArray("SocksPort 0\nTransPort 127.0.0.1:9040\nDNSPort 127.0.0.1:5353\n") << QStringList{} << true;
+        QTest::newRow("both, written differently") << QByteArray("SocksPort 0\ntransport 9040 IsolateClientAddr # mine\nDNSPort localhost:5353\n")
+                                                   << QStringList{} << true;
+        QTest::newRow("one of them") << QByteArray("SocksPort 0\nTransPort 9040\n") << QStringList{dns} << true;
+        QTest::newRow("commented out") << QByteArray("SocksPort 0\n#TransPort 9040\n#DNSPort 5353\n") << QStringList{trans, dns} << true;
+        QTest::newRow("another port") << QByteArray("SocksPort 0\nTransPort 19040\nDNSPort 5353\n") << QStringList{trans} << true;
+        QTest::newRow("switched off on purpose") << QByteArray("SocksPort 0\nTransPort 0\n") << QStringList{} << false;
+        QTest::newRow("broken already") << QByteArray("NoSuchOption 1\n") << QStringList{} << false;
+    }
+
+    void torSetupAddsOnlyMissingPorts()
+    {
+        QFETCH(QByteArray, before);
+        QFETCH(QStringList, added);
+        QFETCH(bool, ok);
+        QTemporaryDir dir;
+        const QString torrc = dir.filePath(QStringLiteral("torrc"));
+        // Tor's answers for these files; then the same with the real one, where it is installed
+        const QString fakeTor = QStringLiteral(R"BASH(
+while [ $# -gt 0 ]; do case "$1" in -f) f=$2; shift ;; --dump-config) dump=1; shift ;; esac; shift; done
+! grep -q '^NoSuch' "$f" || exit 1
+! { grep -qx 'TransPort 0' "$f" && [ "$(grep -c '^TransPort' "$f")" -gt 1 ]; } || exit 1
+[ -z "$dump" ] || sed -E 's/ *#.*//; s/^transport/TransPort/' "$f")BASH");
+        for (bool real : {false, true}) {
+            if (real && QStandardPaths::findExecutable(QStringLiteral("tor")).isEmpty())
+                break;
+            QHash<QString, QString> fakes{{QStringLiteral("systemctl"), QStringLiteral("exit 3")}};
+            if (!real)
+                fakes.insert(QStringLiteral("tor"), fakeTor);
+            QVERIFY(writeFile(torrc, before));
+            BashRun run = torSetup(torrc, fakes);
+            QVERIFY2((run.code == 0) == ok, qPrintable(run.out + run.err));
+            const QByteArray after = readRaw(torrc);
+            if (added.isEmpty()) {
+                QCOMPARE(after, before);
+                QCOMPARE(run.err.isEmpty(), ok);  // says why when it could not
+                continue;
+            }
+            QVERIFY(after.startsWith(before));
+            QStringList lines = QString::fromUtf8(after.mid(before.size())).split(u'\n', Qt::SkipEmptyParts);
+            QVERIFY(lines.takeFirst().startsWith(u'#'));
+            QCOMPARE(lines, added);
+            // Installing again adds nothing
+            QCOMPARE(torSetup(torrc, fakes).code, 0);
+            QCOMPARE(readRaw(torrc), after);
+        }
+    }
+
+    void torSetupReloadsOnlyARunningTorThatChanged()
+    {
+        QTemporaryDir dir;
+        const QString torrc = dir.filePath(QStringLiteral("torrc"));
+        const QString log = dir.filePath(QStringLiteral("log"));
+        const QHash<QString, QString> fakes{
+            {QStringLiteral("tor"), QStringLiteral("case \"$*\" in *--dump-config*) cat \"$4\" ;; esac")},
+            {QStringLiteral("systemctl"), QStringLiteral("[ \"$1\" != is-active ] || exit \"$INACTIVE\"\necho \"$*\" >> \"$LOG\"")}};
+        auto reloads = [&](const char* inactive) {
+            torSetup(torrc, fakes, {{QStringLiteral("INACTIVE"), QLatin1String(inactive)}, {QStringLiteral("LOG"), log}});
+            return readTextFile(log).trimmed();
+        };
+        QVERIFY(writeFile(torrc, "SocksPort 0\n"));
+        QCOMPARE(reloads("3"), QString());  // stopped: it reads the file when it starts
+        QVERIFY(writeFile(torrc, "SocksPort 0\n"));
+        QCOMPARE(reloads("0"), QStringLiteral("reload tor@default.service"));
+        QFile::remove(log);
+        QCOMPARE(reloads("0"), QString());  // ports already there
+    }
+
+    void torSetupWithoutTorIsNotAnError()
+    {
+        QTemporaryDir empty;
+        QProcess p;
+        QProcessEnvironment e;
+        e.insert(QStringLiteral("PATH"), empty.path());
+        p.setProcessEnvironment(e);
+        p.start(QStandardPaths::findExecutable(QStringLiteral("bash")), {torSetupScript(), empty.filePath(QStringLiteral("torrc"))});
+        QVERIFY(p.waitForFinished(10000));
+        QCOMPARE(p.exitCode(), 0);
+        QVERIFY(p.readAllStandardOutput().contains("Tor is not installed"));
+        QVERIFY(QDir(empty.path()).isEmpty());
     }
 
     void composeStacksStopBeforeDocker()

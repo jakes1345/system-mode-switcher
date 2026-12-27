@@ -73,6 +73,8 @@ if [ -n "$SUDO_USER" ]; then
 else
     echo "Set CITADEL_USER/CITADEL_CONFIG in /etc/systemd/system/citadel-hub.service for your desktop user."
 fi
+# Before the hub starts: it may go straight back to Red Team
+"$APP/bin/citadel-tor-setup" || echo "Red Team mode won't work until Tor is set up; everything else does."
 systemctl daemon-reload || true
 systemctl enable citadel-hub.service || true
 systemctl restart citadel-hub.service || true
