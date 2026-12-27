@@ -1,0 +1,29 @@
+OBSIDIAN CITADEL FOR WINDOWS
+Windows 10 or 11, 64-bit. Nothing to install.
+
+START IT
+1. Right-click the zip, choose "Extract All", then open Citadel.exe.
+2. Windows may say "Windows protected your PC", because the app isn't signed.
+   If you got this file straight from your friend: More info > Run anyway.
+
+USE IT
+1. Tick the apps you want closed while you play (browser, Spotify and so on).
+2. Press "Start Gaming mode", then play.
+3. When you're done, press "Back to normal". Your apps and power plan come back.
+While Gaming mode is on, closing the window keeps it in the tray by the clock.
+
+IF GAMES RUN LOW ON MEMORY
+Leave Gaming mode on while you play, then look at the line under the meters.
+It says whether RAM or video memory ran out, and what to do about it.
+"Copy report" copies the numbers so you can paste them to your friend.
+
+GOOD TO KNOW
+- An app that is asking you to save something is left open, never forced shut.
+- Apps that hide in the tray, like Discord, are ended.
+- It doesn't change or hook into games, and leaves anti-cheat and AMD Adrenalin alone.
+- It never goes online.
+- Only the "Pause ..." options need admin permission. They are off by default.
+
+REMOVE IT
+Press "Back to normal", quit it from the tray, and delete Citadel.exe.
+Settings are in %APPDATA%\ObsidianCitadel. You can delete that folder too.
