@@ -609,6 +609,21 @@ private slots:
             QVERIFY2(after.contains(QLatin1String(unit)), unit);
     }
 
+    void verifyIsNotAPassWhenTheHubCannotBeAsked()
+    {
+        QProcess cli;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("CITADEL_HUB_SOCKET"), m_tmp.filePath(QStringLiteral("no-hub.sock")));
+        env.insert(QStringLiteral("CITADEL_CONFIG"), m_tmp.filePath(QStringLiteral("none.toml")));
+        cli.setProcessEnvironment(env);
+        cli.start(QStringLiteral(CITADEL_CLI), {QStringLiteral("verify")});
+        QVERIFY(cli.waitForFinished(20000));
+        const QByteArray out = cli.readAllStandardOutput();
+        QVERIFY(cli.readAllStandardError().contains("Error connecting to Hub"));
+        QVERIFY2(!out.contains("All checked settings match"), out);
+        QCOMPARE(cli.exitCode(), 1);
+    }
+
     // ── Privilege boundary and deployment ───────────────────────────────────
 
     void polkitRequiresAdminAuth()

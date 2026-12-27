@@ -10,8 +10,11 @@ ModeStatus describeMode(const proto::SystemState& s, bool stealth)
     using Level = ModeStatus::Level;
     const proto::ApplyStatus& a = s.apply;
     const QString name = s.profileName();
-    if (name.isEmpty())
+    if (name.isEmpty() && a.state == State::Idle)
         return {Level::None, QStringLiteral("NO MODE APPLIED"), QString(), false};
+    if (name.isEmpty())
+        return {Level::Unknown, QStringLiteral("MODE UNKNOWN"),
+                QStringLiteral("The hub does not report which mode is in place; it may be an older version."), false};
     if (a.state == State::Ok)
         return {Level::Ok, QStringLiteral("%1 MODE").arg(name.toUpper()), QString(), false};
 

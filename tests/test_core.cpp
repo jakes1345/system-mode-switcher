@@ -747,7 +747,10 @@ private slots:
         QCOMPARE(describeMode(s).headline, QStringLiteral("GAMING FAILED"));
         QVERIFY(!describeMode(s).detail.contains(QLatin1String("through Tor")));
 
+        // No name to show: only the hub saying so means that nothing is applied
         s.apply = {};
+        QCOMPARE(describeMode(s).headline, QStringLiteral("MODE UNKNOWN"));
+        QVERIFY(describeMode(s).level == ModeStatus::Level::Unknown);
         s.apply.state = State::Idle;
         QCOMPARE(describeMode(s).headline, QStringLiteral("NO MODE APPLIED"));
         QVERIFY(describeMode(s).level == ModeStatus::Level::None);
@@ -804,23 +807,62 @@ private slots:
         ApplyRequest r = request();
         r.tweaks.stealthMode = true;
         r.tweaks.clearRamOnExit = true;
-        const QString keep = QStringLiteral("= random ] && continue");
         QVERIFY(buildApplyScript(r).contains(QLatin1String("swapoff")));
-        QVERIFY(!buildApplyScript(r).contains(keep));
         r.retry = true;
         const QString s = buildApplyScript(r);
         QVERIFY(!s.contains(QLatin1String("swapoff")));
         QVERIFY(!s.contains(QLatin1String("drop_caches")));
-        // Links that already have a random MAC stay up; the Tor redirect is still attempted
-        QVERIFY(s.contains(keep));
-        QVERIFY(s.indexOf(keep) < s.indexOf(QLatin1String("nmcli connection up")));
-        QVERIFY(s.contains(QLatin1String("--to-ports 9040")));
+        QVERIFY(s.contains(QLatin1String("--to-ports 9040")));  // the Tor redirect is still attempted
         QProcess bash;
         bash.start(QStringLiteral("bash"), {QStringLiteral("-n")});  // parse only, runs nothing
         bash.write(s.toUtf8());
         bash.closeWriteChannel();
         QVERIFY(bash.waitForFinished(10000));
         QCOMPARE(bash.exitCode(), 0);
+    }
+
+    // The MAC loop alone, against an nmcli that is a shell function over files in a temp directory
+    void retryOnlySkipsLinksThatDidReconnect()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto macStep = [&](bool retry, bool upWorks) {
+            ApplyRequest r = request();
+            r.tweaks.stealthMode = true;
+            r.retry = retry;
+            const QString s = buildApplyScript(r);
+            const int from = s.indexOf(QLatin1String("echo \"STEALTH_MODE ACTIVE"));
+            const int to = s.indexOf(QLatin1String("echo \"Network: Transparent Tor"));
+            if (from < 0 || to < from)
+                return QStringLiteral("MAC step not found");
+            const QString stub = QStringLiteral(
+                "T=%1; UP=%2; CITADEL_STATE=$T; CITADEL_FAILURES=0; ups=0\n"
+                "citadel_fail() { CITADEL_FAILURES=$((CITADEL_FAILURES + 1)); }\n"
+                "citadel_warn() { :; }\n"
+                "nmcli() {\n"
+                "    case \"$*\" in\n"
+                "    *'device status') echo citadeltest0:ethernet ;;\n"
+                "    *'device show citadeltest0') echo 'Wired 1' ;;\n"
+                "    *'connection show Wired 1') cat \"$T/setting\" 2>/dev/null ;;\n"
+                "    'connection modify Wired 1 '*) echo random > \"$T/setting\" ;;\n"
+                "    'connection up Wired 1') ups=$((ups + 1)); [ \"$UP\" = 1 ] ;;\n"
+                "    esac\n"
+                "}\n").arg(shellQuote(dir.path())).arg(upWorks ? 1 : 0);
+            QProcess sh;
+            sh.start(QStringLiteral("bash"), {QStringLiteral("-c"), stub + s.mid(from, to - from)
+                                                                         + QStringLiteral("\necho \"ups=$ups failures=$CITADEL_FAILURES\"")});
+            sh.waitForFinished(10000);
+            return QString::fromUtf8(sh.readAllStandardOutput()).trimmed().section(u'\n', -1);
+        };
+        // The setting says "random" from here on, but the link never came back with it
+        QCOMPARE(macStep(false, false), QStringLiteral("ups=1 failures=1"));
+        QCOMPARE(macStep(true, false), QStringLiteral("ups=1 failures=1"));
+        QCOMPARE(macStep(true, true), QStringLiteral("ups=1 failures=0"));
+        // Now it has: later retries leave it connected
+        QCOMPARE(macStep(true, true), QStringLiteral("ups=0 failures=0"));
+        // Choosing the mode again is not a retry, and a failure there counts again
+        QCOMPARE(macStep(false, false), QStringLiteral("ups=1 failures=1"));
+        QCOMPARE(macStep(true, true), QStringLiteral("ups=1 failures=0"));
     }
 };
 
