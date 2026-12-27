@@ -83,7 +83,9 @@ if(CITADEL_BUILD_TESTS)
     add_executable(test_hub tests/test_hub.cpp src/hub/policy.cpp src/hub/reconciler.cpp src/hub/server.cpp)
     target_link_libraries(test_hub PRIVATE citadel_core Qt6::Test)
     target_include_directories(test_hub PRIVATE src/hub)
-    target_compile_definitions(test_hub PRIVATE CITADEL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    target_compile_definitions(test_hub PRIVATE CITADEL_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        CITADEL_CLI="$<TARGET_FILE:obsidian-citadel-cli>")
+    add_dependencies(test_hub obsidian-citadel-cli)
     add_test(NAME test_hub COMMAND test_hub)
 endif()
 

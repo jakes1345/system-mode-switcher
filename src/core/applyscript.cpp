@@ -686,17 +686,21 @@ done)BASH");
         // either Citadel's own from before a reboot, or the user's and needs no undoing.
         L << sh(R"BASH(echo "STEALTH_MODE ACTIVE: Randomizing MAC on every Wi-Fi and Ethernet link..."
 mkdir -p -m 0700 "$CITADEL_KEEP" || citadel_warn "cannot create $CITADEL_KEEP; leaving this mode won't restore MAC and Bluetooth"
-while IFS=: read -r dev type; do
+%1while IFS=: read -r dev type; do
     case "$type" in wifi) prop=802-11-wireless.cloned-mac-address ;; ethernet) prop=802-3-ethernet.cloned-mac-address ;; *) continue ;; esac
     conn=$(nmcli -e no -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)
     [ -n "$conn" ] || continue
-    cur=$(nmcli -e no -g "$prop" connection show "$conn" 2>/dev/null) || { citadel_warn "could not read the MAC setting of '$conn'; $dev not randomised"; continue; }
-%1    if [ "$cur" != random ] && ! citadel_mac_saved "$conn"; then
+%2    cur=$(nmcli -e no -g "$prop" connection show "$conn" 2>/dev/null) || { citadel_fail "random MAC on $dev (its current setting can't be read)"; continue; }
+    if [ "$cur" != random ] && ! citadel_mac_saved "$conn"; then
         printf '%s\t%s\t%s\n' "$conn" "$prop" "$cur" >> "$CITADEL_KEEP/mac" || citadel_warn "could not save the MAC setting of '$conn'"
     fi
-    nmcli connection modify "$conn" "$prop" random || { citadel_warn "MAC randomisation failed on $dev"; continue; }
-    nmcli connection up "$conn" >/dev/null 2>&1 || citadel_warn "$dev did not reconnect"
-    echo "STEALTH_MODE: $dev ($type) now $(cat /sys/class/net/$dev/address 2>/dev/null)"
+    nmcli connection modify "$conn" "$prop" random || { citadel_fail "random MAC on $dev"; continue; }
+    if nmcli connection up "$conn" >/dev/null 2>&1; then
+        printf '%s\n' "$conn" >> "$CITADEL_STATE/mac-up"
+        echo "STEALTH_MODE: $dev ($type) now $(cat /sys/class/net/$dev/address 2>/dev/null)"
+    else
+        citadel_fail "$dev did not reconnect with a random MAC"
+    fi
 done < <(nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
 echo "Network: Transparent Tor Routing..."
 tor_uid=$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || id -u _tor 2>/dev/null)
@@ -718,8 +722,10 @@ if bt=$(rfkill list bluetooth 2>/dev/null); then
     case "$bt" in *'Soft blocked: yes'*) ;; *) touch "$CITADEL_KEEP/bt-blocked" ;; esac
     rfkill block bluetooth 2>/dev/null || true
 fi)BASH")
-                 // A retry must not drop links that already got their random MAC
-                 .arg(req.retry ? QStringLiteral("    [ \"$cur\" = random ] && continue\n") : QString());
+                 // A retry leaves links connected that came back with their random MAC. The
+                 // setting alone doesn't prove that: it says "random" before the link reconnects.
+                 .arg(req.retry ? QString() : QStringLiteral("rm -f \"$CITADEL_STATE/mac-up\"\n"),
+                      req.retry ? QStringLiteral("    grep -qxF -- \"$conn\" \"$CITADEL_STATE/mac-up\" 2>/dev/null && continue\n") : QString());
         return L.join(u'\n');
     }
 

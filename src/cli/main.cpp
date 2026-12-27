@@ -88,9 +88,10 @@ int verify()
 {
     QJsonObject result;
     QString error;
-    proto::SystemState state;
-    if (hubRequestSync(QStringLiteral("get_state"), {}, 15000, &result, &error))
-        state = proto::SystemState::fromJson(result);
+    const bool asked = hubRequestSync(QStringLiteral("get_state"), {}, 15000, &result, &error);
+    if (!asked)
+        err(QStringLiteral("Error connecting to Hub: ") + error);
+    const proto::SystemState state = proto::SystemState::fromJson(result);
     const Config config = loadConfig();
     const ProfileConfig* prof = config.profiles.find(state.profileName());
     const ModeStatus mode = modeOf(state, config);
@@ -113,12 +114,17 @@ int verify()
                 .arg(QString::fromLatin1(mark), k.label.leftJustified(26), k.live.isEmpty() ? QStringLiteral("n/a") : k.live,
                      k.target.isEmpty() || k.status == Knob::Status::Match ? QString() : QStringLiteral("   (want %1)").arg(k.target)));
     }
-    out(bad ? QStringLiteral("\n%1 setting(s) not as the profile wants.").arg(bad) : QStringLiteral("\nAll checked settings match."));
+    out(!prof ? QStringLiteral("\nNothing was checked: no known profile to compare with.")
+        : bad ? QStringLiteral("\n%1 setting(s) not as the profile wants.").arg(bad)
+              : QStringLiteral("\nAll checked settings match."));
+    if (!asked)
+        return 1;
     // Matching knobs don't make up for a failed step: these checks don't cover Tor routing
     const bool notInPlace = mode.level != ModeStatus::Level::Ok && mode.level != ModeStatus::Level::None;
     if (notInPlace)
         out(QStringLiteral("\nActive Profile: ") + modeLine(state, mode));
-    return bad || notInPlace ? 1 : 0;
+    const bool unchecked = !prof && mode.level != ModeStatus::Level::None;  // not in this user's config
+    return bad || notInPlace || unchecked ? 1 : 0;
 }
 
 int describe(const QString& name)

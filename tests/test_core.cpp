@@ -194,7 +194,7 @@ case "$*" in
         [ -e "$W/nm/$3" ] || exit 10
         case "$5" in *\\*) exit 2 ;; esac
         echo "modify $3 $4 $5" >> "$W/log"; printf '%s' "$5" > "$W/nm/$3" ;;
-    "connection up "*) echo "up $3" >> "$W/log" ;;
+    "connection up "*) echo "up $3" >> "$W/log"; [ -z "$UP_FAILS" ] ;;
     *) echo "unexpected: nmcli $*" >> "$W/log"; exit 2 ;;
 esac)BASH")},
             {QStringLiteral("rfkill"), QStringLiteral(R"BASH(
@@ -862,7 +862,10 @@ private slots:
         QCOMPARE(describeMode(s).headline, QStringLiteral("GAMING FAILED"));
         QVERIFY(!describeMode(s).detail.contains(QLatin1String("through Tor")));
 
+        // No name to show: only the hub saying so means that nothing is applied
         s.apply = {};
+        QCOMPARE(describeMode(s).headline, QStringLiteral("MODE UNKNOWN"));
+        QVERIFY(describeMode(s).level == ModeStatus::Level::Unknown);
         s.apply.state = State::Idle;
         QCOMPARE(describeMode(s).headline, QStringLiteral("NO MODE APPLIED"));
         QVERIFY(describeMode(s).level == ModeStatus::Level::None);
@@ -919,17 +922,12 @@ private slots:
         ApplyRequest r = request();
         r.tweaks.stealthMode = true;
         r.tweaks.clearRamOnExit = true;
-        const QString keep = QStringLiteral("= random ] && continue");
         QVERIFY(buildApplyScript(r).contains(QLatin1String("swapoff")));
-        QVERIFY(!buildApplyScript(r).contains(keep));
         r.retry = true;
         const QString s = buildApplyScript(r);
         QVERIFY(!s.contains(QLatin1String("swapoff")));
         QVERIFY(!s.contains(QLatin1String("drop_caches")));
-        // Links that already have a random MAC stay up; the Tor redirect is still attempted
-        QVERIFY(s.contains(keep));
-        QVERIFY(s.indexOf(keep) < s.indexOf(QLatin1String("nmcli connection up")));
-        QVERIFY(s.contains(QLatin1String("--to-ports 9040")));
+        QVERIFY(s.contains(QLatin1String("--to-ports 9040")));  // the Tor redirect is still attempted
         QProcess bash;
         bash.start(QStringLiteral("bash"), {QStringLiteral("-n")});  // parse only, runs nothing
         bash.write(s.toUtf8());
@@ -1131,6 +1129,44 @@ private slots:
         net.apply(false);
         QCOMPARE(net.mac("Wired"), QStringLiteral("stable"));
         QCOMPARE(net.get("bt"), QStringLiteral("no"));
+    }
+
+    void retryOnlySkipsLinksThatDidReconnect()
+    {
+        FakeNet net;
+        net.put("devices", "eth0:ethernet:Wired\n");
+        // "times brought up, steps failed"
+        auto macStep = [&](bool retry, bool upWorks) {
+            net.clearLog();
+            const BashRun run = net.apply(true, retry, {{QStringLiteral("UP_FAILS"), upWorks ? QString() : QStringLiteral("1")}});
+            return QStringLiteral("ups=%1 failures=%2").arg(net.log().count(QStringLiteral("up Wired"))).arg(run.code);
+        };
+        // The setting says "random" from here on, but the link never came back with it
+        QCOMPARE(macStep(false, false), QStringLiteral("ups=1 failures=1"));
+        QCOMPARE(net.mac("Wired"), QStringLiteral("random"));
+        QCOMPARE(macStep(true, false), QStringLiteral("ups=1 failures=1"));
+        QCOMPARE(macStep(true, true), QStringLiteral("ups=1 failures=0"));
+        // Now it has: later retries leave it connected
+        QCOMPARE(macStep(true, true), QStringLiteral("ups=0 failures=0"));
+        // Choosing the mode again is not a retry, and a failure there counts again
+        QCOMPARE(macStep(false, false), QStringLiteral("ups=1 failures=1"));
+        QCOMPARE(macStep(true, true), QStringLiteral("ups=1 failures=0"));
+        // None of those attempts replaced the original
+        net.apply(false);
+        QCOMPARE(net.mac("Wired"), QString());
+    }
+
+    void linkThatCannotBeRandomisedFailsTheApply()
+    {
+        FakeNet net;
+        BashRun run = net.apply(true, false, {{QStringLiteral("NM_DOWN"), QStringLiteral("1")}});
+        QCOMPARE(run.code, 2);
+        QVERIFY2(run.err.contains(QLatin1String("FAILED: random MAC on wlan0")), qPrintable(run.err));
+        // Its current setting can't be read either
+        QFile::remove(net.dir.filePath(QStringLiteral("nm/Wired")));
+        run = net.apply(true);
+        QCOMPARE(run.code, 1);
+        QVERIFY2(run.err.contains(QLatin1String("FAILED: random MAC on eth0")), qPrintable(run.err));
     }
 };
 
