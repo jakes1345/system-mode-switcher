@@ -571,6 +571,27 @@ else
     iptables -t nat -C OUTPUT -m owner --uid-owner "$tor_uid" -j RETURN 2>/dev/null || iptables -t nat -I OUTPUT 1 -m owner --uid-owner "$tor_uid" -j RETURN
     iptables -t nat -C OUTPUT -p tcp --syn -j REDIRECT --to-ports 9040 2>/dev/null || iptables -t nat -A OUTPUT -p tcp --syn -j REDIRECT --to-ports 9040 || citadel_fail "Tor TCP redirect"
     iptables -t nat -C OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353 || citadel_fail "Tor DNS redirect"
+    # Tor carries nothing else, so the rest would leave with the real address: refuse it. REJECT rather than
+    # DROP, so apps fall back to IPv4 and TCP at once. $1 = iptables or ip6tables, $2 = rules after the common ones.
+    # The restore swaps the whole chain in one go, and it must come first: ufw's own rules accept before their end.
+    citadel_only_tor() {
+        "$1-restore" -w 5 --noflush <<RULES || return 1
+*filter
+:CITADEL_TOR - [0:0]
+-A CITADEL_TOR -o lo -j RETURN
+-A CITADEL_TOR -m owner --uid-owner $tor_uid -j RETURN
+$2
+COMMIT
+RULES
+        [ "$("$1" -S OUTPUT 1 2>/dev/null)" = "-A OUTPUT -j CITADEL_TOR" ] || "$1" -I OUTPUT 1 -j CITADEL_TOR
+    }
+    # Redirected DNS is matched by address: here it still counts as leaving by its old link. DHCP keeps the lease.
+    citadel_only_tor iptables '-A CITADEL_TOR -d 127.0.0.0/8 -j RETURN
+-A CITADEL_TOR -p udp --sport 68 --dport 67 -j RETURN
+-A CITADEL_TOR -p udp -j REJECT' || citadel_fail "block UDP outside Tor"
+    # No such file: the kernel runs without IPv6
+    [ ! -e /proc/net/if_inet6 ] || citadel_only_tor ip6tables '-A CITADEL_TOR -p tcp -j REJECT --reject-with tcp-reset
+-A CITADEL_TOR -j REJECT' || citadel_fail "block IPv6"
 fi
 iptables -C INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset || citadel_warn "SSH reject rule"
 if ! rfkill list bluetooth 2>/dev/null | grep -q 'Soft blocked: yes'; then touch "$CITADEL_STATE/bt-blocked"; fi
@@ -582,7 +603,12 @@ rfkill block bluetooth 2>/dev/null || true)BASH")
                       retry ? QStringLiteral("    grep -qxF -- \"$conn\" \"$CITADEL_STATE/mac-up\" 2>/dev/null"
                                         " && [ \"$(nmcli -g \"$prop\" connection show \"$conn\" 2>/dev/null)\" = random ] && continue\n") : QString());
     } else {
-        L << sh(R"BASH(rm -f "$CITADEL_STATE/mac-up"
+        // The blocks go first: a link that reconnects below needs IPv6 to get its address back
+        L << sh(R"BASH(for ipt in iptables ip6tables; do
+    while $ipt -D OUTPUT -j CITADEL_TOR 2>/dev/null; do :; done
+    $ipt -F CITADEL_TOR 2>/dev/null && $ipt -X CITADEL_TOR 2>/dev/null
+done
+rm -f "$CITADEL_STATE/mac-up"
 if [ -r "$CITADEL_STATE/mac" ]; then
     while IFS=$'\t' read -r conn prop prev; do
         case "$prop" in 802-*) ;; *) prev=$prop; prop=802-11-wireless.cloned-mac-address ;; esac  # pre-Ethernet state files

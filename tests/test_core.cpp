@@ -406,6 +406,35 @@ private slots:
         QVERIFY(buildApplyScript(r).contains(QStringLiteral("while iptables -t nat -D OUTPUT")));
     }
 
+    // The firewall part for real, in a network of its own (see the script)
+    void redTeamLetsNothingAroundTor()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto save = [&](const char* name, bool stealth, const char* from, const char* to) {
+            ApplyRequest r = request();
+            r.tweaks.stealthMode = stealth;
+            const QString s = buildApplyScript(r);
+            const int a = s.indexOf(QLatin1String(from)), b = s.indexOf(QLatin1String(to), qMax(a, 0));
+            QFile f(dir.filePath(QLatin1String(name)));
+            return a >= 0 && b > a && f.open(QIODevice::WriteOnly) && f.write(s.mid(a, b - a).toUtf8()) > 0;
+        };
+        QVERIFY(save("apply.sh", true, "echo \"Network: Transparent Tor", "if ! rfkill list"));
+        QVERIFY(save("remove.sh", false, "for ipt in iptables", "if [ -e \"$CITADEL_STATE/bt-blocked\""));
+        QProcess p;
+        p.setProcessChannelMode(QProcess::MergedChannels);
+        p.start(QStringLiteral("unshare"),
+                {QStringLiteral("--user"), QStringLiteral("--map-root-user"), QStringLiteral("--net"), QStringLiteral("python3"),
+                 QStringLiteral(CITADEL_SOURCE_DIR "/tests/redteam_net.py"), dir.filePath(QStringLiteral("apply.sh")),
+                 dir.filePath(QStringLiteral("remove.sh"))});
+        const bool ended = p.waitForFinished(60000);
+        const QByteArray out = p.readAll();
+        // The script prints "ok" or "FAIL" for each check once its network is up
+        if (!out.contains("ok  ") && !out.contains("FAIL"))
+            QSKIP(qPrintable(QStringLiteral("no private network here: ") + QString::fromUtf8(out).trimmed()));
+        QVERIFY2(ended && p.exitCode() == 0, out.constData());
+    }
+
     void composeStacksStopBeforeDocker()
     {
         ApplyRequest r = request();
