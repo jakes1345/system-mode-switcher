@@ -153,7 +153,7 @@ struct FakeNet {
     {
         QDir(dir.filePath(QStringLiteral("run"))).removeRecursively();
         QDir(dir.path()).mkpath(QStringLiteral("run"));
-        for (const char* f : {"rules", "tor", "ss-calls"})
+        for (const char* f : {"rules-iptables", "rules-ip6tables", "CITADEL_TOR-iptables", "CITADEL_TOR-ip6tables", "tor", "ss-calls"})
             QFile::remove(dir.filePath(QLatin1String(f)));
         clearLog();
     }
@@ -179,6 +179,22 @@ struct FakeNet {
 
     static QHash<QString, QString> fakes()
     {
+        // Rules are kept per command, whatever the table; a chain of its own is a file
+        const QString iptables = QStringLiteral(R"BASH(
+me=${0##*/}; rules=$W/rules-$me; touch "$rules"; args=" $* "
+rule=$(printf '%s' "$args" | sed -E 's/ -[ACDI] ([A-Z]+)( 1 )?/ \1 /; s/  +/ /g')
+case "$args" in
+    *" -C "*) grep -qxF -- "$rule" "$rules" ;;
+    *" -S OUTPUT 1 "*) ! grep -qxF ' OUTPUT -j CITADEL_TOR ' "$rules" || echo '-A OUTPUT -j CITADEL_TOR' ;;
+    *" -D "*) grep -qxF -- "$rule" "$rules" || exit 1
+              grep -vxF -- "$rule" "$rules" > "$rules.new"; mv "$rules.new" "$rules"; echo "$me$args" >> "$W/log" ;;
+    *" -F "*) [ -e "$W/$2-$me" ] || exit 1; : > "$W/$2-$me" ;;
+    *" -X "*) rm "$W/$2-$me" ;;
+    *) printf '%s\n' "$rule" >> "$rules"; echo "$me$args" >> "$W/log" ;;
+esac)BASH");
+        const QString restore = QStringLiteral(R"BASH(
+[ -z "$RESTORE_FAILS" ] || exit 1
+me=${0##*/}; cat > "$W/CITADEL_TOR-${me%-restore}")BASH");
         return {
             // -g escapes ':' unless told `-e no`, like the real one
             {QStringLiteral("nmcli"), QStringLiteral(R"BASH(
@@ -216,15 +232,10 @@ case "$*" in
     *:9040*) echo 'LISTEN 0 4096 127.0.0.1:9040 0.0.0.0:* users:(("tor",pid=1,fd=6))' ;;
     *:5353*) [ -n "$NO_DNSPORT" ] || echo 'UNCONN 0 0 127.0.0.1:5353 0.0.0.0:* users:(("tor",pid=1,fd=7))' ;;
 esac)BASH")},
-            {QStringLiteral("iptables"), QStringLiteral(R"BASH(
-touch "$W/rules"; args=" $* "
-rule=$(printf '%s' "$args" | sed -E 's/ -[ACDI] ([A-Z]+)( 1 )?/ \1 /; s/  +/ /g')
-case "$args" in
-    *" -C "*) grep -qxF -- "$rule" "$W/rules" ;;
-    *" -D "*) grep -qxF -- "$rule" "$W/rules" || exit 1
-              grep -vxF -- "$rule" "$W/rules" > "$W/rules.new"; mv "$W/rules.new" "$W/rules" ;;
-    *) printf '%s\n' "$rule" >> "$W/rules"; echo "iptables$args" >> "$W/log" ;;
-esac)BASH")},
+            {QStringLiteral("iptables"), iptables},
+            {QStringLiteral("ip6tables"), iptables},
+            {QStringLiteral("iptables-restore"), restore},
+            {QStringLiteral("ip6tables-restore"), restore},
             {QStringLiteral("id"), QStringLiteral("echo 999")},
             {QStringLiteral("sleep"), QStringLiteral("echo \"sleep $*\" >> \"$W/log\"")},
         };
@@ -519,6 +530,35 @@ private slots:
                 QVERIFY2(line.contains(QLatin1String(" -C ")), qPrintable(line));
         r.tweaks.stealthMode = false;
         QVERIFY(buildApplyScript(r).contains(QStringLiteral("while iptables -t nat -D OUTPUT")));
+    }
+
+    // The firewall part for real, in a network of its own (see the script)
+    void redTeamLetsNothingAroundTor()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto save = [&](const char* name, bool stealth, const char* from, const char* to) {
+            ApplyRequest r = request();
+            r.tweaks.stealthMode = stealth;
+            const QString s = buildApplyScript(r);
+            const int a = s.indexOf(QLatin1String(from)), b = s.indexOf(QLatin1String(to), qMax(a, 0));
+            QFile f(dir.filePath(QLatin1String(name)));
+            return a >= 0 && b > a && f.open(QIODevice::WriteOnly) && f.write(s.mid(a, b - a).toUtf8()) > 0;
+        };
+        QVERIFY(save("apply.sh", true, "echo \"Network: Transparent Tor", "if bt=$(rfkill list"));
+        QVERIFY(save("remove.sh", false, "for ipt in iptables", "if [ -e \"$CITADEL_KEEP/bt-blocked\""));
+        QProcess p;
+        p.setProcessChannelMode(QProcess::MergedChannels);
+        p.start(QStringLiteral("unshare"),
+                {QStringLiteral("--user"), QStringLiteral("--map-root-user"), QStringLiteral("--net"), QStringLiteral("python3"),
+                 QStringLiteral(CITADEL_SOURCE_DIR "/tests/redteam_net.py"), dir.filePath(QStringLiteral("apply.sh")),
+                 dir.filePath(QStringLiteral("remove.sh"))});
+        const bool ended = p.waitForFinished(60000);
+        const QByteArray out = p.readAll();
+        // The script prints "ok" or "FAIL" for each check once its network is up
+        if (!out.contains("ok  ") && !out.contains("FAIL"))
+            QSKIP(qPrintable(QStringLiteral("no private network here: ") + QString::fromUtf8(out).trimmed()));
+        QVERIFY2(ended && p.exitCode() == 0, out.constData());
     }
 
     void composeStacksStopBeforeDocker()
@@ -943,8 +983,8 @@ private slots:
         FakeNet net;
         BashRun run = net.apply(true);
         QVERIFY2(run.code == 0, qPrintable(run.err));
-        QVERIFY2(net.get("rules").contains(QLatin1String("--to-ports 9040")), qPrintable(net.get("rules")));
-        QVERIFY(net.get("rules").contains(QLatin1String("--to-ports 5353")));
+        QVERIFY2(net.get("rules-iptables").contains(QLatin1String("--to-ports 9040")), qPrintable(net.get("rules-iptables")));
+        QVERIFY(net.get("rules-iptables").contains(QLatin1String("--to-ports 5353")));
         const QStringList log = net.log();
         const int unmask = indexOfLine(log, "systemctl unmask --runtime tor@default.service");
         const int start = indexOfLine(log, "systemctl start tor@default.service");
@@ -980,7 +1020,7 @@ private slots:
         BashRun run = net.apply(true, false, {{QStringLiteral("TOR_SLOW"), QStringLiteral("5")}});
         QVERIFY2(run.code == 0, qPrintable(run.err));
         QVERIFY(indexOfLine(net.log(), "sleep") >= 0);
-        QVERIFY(net.get("rules").contains(QLatin1String("--to-ports 9040")));
+        QVERIFY(net.get("rules-iptables").contains(QLatin1String("--to-ports 9040")));
     }
 
     void torNotListeningStillFails_data()
@@ -997,13 +1037,43 @@ private slots:
         BashRun run = net.apply(true, false, {{fault, QStringLiteral("1")}});
         QCOMPARE(run.code, 1);
         QVERIFY2(run.err.contains(QLatin1String("FAILED: Tor is not listening")), qPrintable(run.err));
-        QVERIFY(!net.get("rules").contains(QLatin1String("REDIRECT")));
+        QVERIFY(!net.get("rules-iptables").contains(QLatin1String("REDIRECT")));
         // Gives up after 10 s
         double waited = 0;
         for (const QString& l : net.log())
             if (l.startsWith(QLatin1String("sleep ")))
                 waited += l.mid(6).toDouble();
         QVERIFY2(waited > 0 && waited <= 10, qPrintable(QString::number(waited)));
+    }
+
+    void whatTorCannotCarryIsBlockedOnlyWhileTorListens()
+    {
+        FakeNet net;
+        net.apply(true, false, {{QStringLiteral("TOR_BROKEN"), QStringLiteral("1")}});
+        QVERIFY(!net.has("CITADEL_TOR-iptables"));  // it refuses DNS that isn't redirected
+        QVERIFY(!net.has("CITADEL_TOR-ip6tables"));
+        QCOMPARE(net.apply(true).code, 0);
+        QVERIFY(net.get("CITADEL_TOR-iptables").contains(QLatin1String("--uid-owner 999 -j RETURN")));
+        if (QFile::exists(QStringLiteral("/proc/net/if_inet6")))
+            QVERIFY(net.get("rules-ip6tables").contains(QLatin1String("CITADEL_TOR")));
+
+        // Leaving: gone before a link reconnects, which needs IPv6 to get its address
+        net.clearLog();
+        BashRun run = net.apply(false);
+        QVERIFY2(run.err.isEmpty(), qPrintable(run.err));
+        const int gone = indexOfLine(net.log(), "iptables -D OUTPUT -j CITADEL_TOR");
+        QVERIFY(gone >= 0 && gone < net.log().indexOf(QStringLiteral("up Wired")));
+        for (const char* left : {"CITADEL_TOR-iptables", "CITADEL_TOR-ip6tables"})
+            QVERIFY2(!net.has(left), left);
+        QCOMPARE(net.get("rules-iptables") + net.get("rules-ip6tables"), QString());
+    }
+
+    void blockThatDoesNotGoInFailsTheApply()
+    {
+        FakeNet net;
+        const BashRun run = net.apply(true, false, {{QStringLiteral("RESTORE_FAILS"), QStringLiteral("1")}});
+        QVERIFY(run.code > 0);
+        QVERIFY2(run.err.contains(QLatin1String("FAILED: block UDP outside Tor")), qPrintable(run.err));
     }
 
     void leavingStealthAfterRebootRestoresMacs()

@@ -41,7 +41,7 @@ Five profiles are built in. Every one can be edited, and you can add your own.
 | **Gaming** | Only what a game needs: Docker, databases and web servers are stopped | `performance` CPU governor, CPU cores reserved for the game, swappiness 10, THP off, AMD GPU forced to its high performance level, higher PipeWire priority |
 | **Programming** | Docker, PostgreSQL, MySQL, Nginx, PHP-FPM, Samba, Cloudflare Tunnel | Balanced defaults |
 | **AI + Dev** | The Programming stack plus Ollama, a Qdrant vector database and a local AI assistant stack | THP `madvise` |
-| **Red Team** | Fail2Ban, Snort, Tor and an OWASP Juice Shop lab | Stealth: all TCP and DNS routed through Tor, SSH port closed, Wi-Fi MAC randomized, Bluetooth blocked, page caches dropped and swap cycled on apply |
+| **Red Team** | Fail2Ban, Snort, Tor and an OWASP Juice Shop lab | Stealth: IPv4 TCP and DNS routed through Tor, IPv6 and other UDP blocked, SSH port closed, Wi-Fi MAC randomized, Bluetooth blocked, page caches dropped and swap cycled on apply |
 | **Game Dev** | MySQL, Nginx and Samba for sharing builds | Light background load |
 
 ## What a profile controls
@@ -52,7 +52,7 @@ Five profiles are built in. Every one can be edited, and you can add your own.
 - **Memory:** swappiness, transparent huge pages, `vm.dirty_ratio` and `vm.dirty_background_ratio`.
 - **GPU:** the vendor is detected from the card's PCI ID. Telemetry comes from sysfs on AMD and Intel and from `nvidia-smi` on NVIDIA; [LACT](https://github.com/ilya-zlobintsev/LACT) reports AMD performance mode if it is installed. On AMD, a profile can force the DPM performance level to `high`. A profile's GPU power limit is applied on switch (reset to the card default when unset), and the dashboard sets NVIDIA performance mode for your session after a successful apply.
 - **Audio:** raises PipeWire and WirePlumber scheduling priority for lower latency while gaming.
-- **Network:** transparent Tor routing, SSH lockout, MAC randomization and Bluetooth blocking (Red Team).
+- **Network:** transparent Tor routing, blocking IPv6 and UDP that Tor can't carry, SSH lockout, MAC randomization and Bluetooth blocking (Red Team).
 
 ### Tuning steps
 
@@ -107,6 +107,7 @@ obsidian-citadel-cli monitor          # live telemetry
 ## Security
 
 - **Red Team only counts as on when none of its essential steps failed**, Tor routing and the random MAC included. Otherwise the dashboard, the tray and `obsidian-citadel-cli status` say `ASSUME NO TOR`. When the hub restores Red Team after a reboot and that fails, it tries again after 5 s, then less and less often (at most every 5 minutes), until it works or you switch mode. Until Tor routing is in place, traffic goes out directly: Citadel does not block it.
+- **What Red Team covers.** New IPv4 TCP connections and DNS from this machine go through Tor. IPv6 and all other UDP are refused, so QUIC, voice and video calls, UDP VPNs and network time sync don't work in this mode; DHCP still does. Not covered: IPv4 ping, connections that were already open when you switched, replies to machines that connect to this one, and traffic from Docker containers.
 - **Leaving Red Team undoes it, even after a reboot.** Your original MAC settings and whether Bluetooth was on are kept in `/var/lib/obsidian-citadel/prev-state` until they have been put back.
 - **The hub listens only on a unix socket**, `/run/citadel/hub.sock`, owned by the user named in `CITADEL_USER` with mode `0600`, and also checks each connecting process's uid (`SO_PEERCRED`). There is no TCP port: other machines and other local users can't reach it. Requests over 1 MiB are dropped.
 - **Commands come only from root-owned config.** The services and processes a profile may manage, including every `start_cmd` and `stop_cmd`, come from `/etc/obsidian-citadel/citadel.toml` (same TOML format, `[[service]]` and `[[process]]` tables) or the built-in defaults. That file and its directories must be owned by root and not group- or world-writable, or the hub refuses it. Your `~/obsidian-citadel.toml` and the dashboard only supply profile values: on/off for known services and processes, and checked tweak values.
