@@ -690,8 +690,8 @@ mkdir -p -m 0700 "$CITADEL_KEEP" || citadel_warn "cannot create $CITADEL_KEEP; l
     case "$type" in wifi) prop=802-11-wireless.cloned-mac-address ;; ethernet) prop=802-3-ethernet.cloned-mac-address ;; *) continue ;; esac
     conn=$(nmcli -e no -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)
     [ -n "$conn" ] || continue
-%2    cur=$(nmcli -e no -g "$prop" connection show "$conn" 2>/dev/null) || { citadel_fail "random MAC on $dev (its current setting can't be read)"; continue; }
-    if [ "$cur" != random ] && ! citadel_mac_saved "$conn"; then
+    cur=$(nmcli -e no -g "$prop" connection show "$conn" 2>/dev/null) || { citadel_fail "random MAC on $dev (its current setting can't be read)"; continue; }
+%2    if [ "$cur" != random ] && ! citadel_mac_saved "$conn"; then
         printf '%s\t%s\t%s\n' "$conn" "$prop" "$cur" >> "$CITADEL_KEEP/mac" || citadel_warn "could not save the MAC setting of '$conn'"
     fi
     nmcli connection modify "$conn" "$prop" random || { citadel_fail "random MAC on $dev"; continue; }
@@ -722,15 +722,17 @@ if bt=$(rfkill list bluetooth 2>/dev/null); then
     case "$bt" in *'Soft blocked: yes'*) ;; *) touch "$CITADEL_KEEP/bt-blocked" ;; esac
     rfkill block bluetooth 2>/dev/null || true
 fi)BASH")
-                 // A retry leaves links connected that came back with their random MAC. The
-                 // setting alone doesn't prove that: it says "random" before the link reconnects.
+                 // A retry leaves links connected that came back with their random MAC. That takes
+                 // both checks: the setting says "random" before the link reconnects, and the
+                 // record can be older than the last time the real MAC was restored.
                  .arg(req.retry ? QString() : QStringLiteral("rm -f \"$CITADEL_STATE/mac-up\"\n"),
-                      req.retry ? QStringLiteral("    grep -qxF -- \"$conn\" \"$CITADEL_STATE/mac-up\" 2>/dev/null && continue\n") : QString());
+                      req.retry ? QStringLiteral("    [ \"$cur\" = random ] && grep -qxF -- \"$conn\" \"$CITADEL_STATE/mac-up\" 2>/dev/null && continue\n") : QString());
         return L.join(u'\n');
     }
 
     // What could not be put back stays saved for the next apply
-    L << sh(R"BASH(if [ -r "$CITADEL_KEEP/mac" ]; then
+    L << sh(R"BASH(rm -f "$CITADEL_STATE/mac-up"
+if [ -r "$CITADEL_KEEP/mac" ]; then
     left=""
     while IFS=$'\t' read -r conn prop prev; do
         case "$prop" in 802-*) ;; *) prev=$prop; prop=802-11-wireless.cloned-mac-address ;; esac  # pre-Ethernet state files

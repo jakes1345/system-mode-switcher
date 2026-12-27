@@ -1151,9 +1151,19 @@ private slots:
         // Choosing the mode again is not a retry, and a failure there counts again
         QCOMPARE(macStep(false, false), QStringLiteral("ups=1 failures=1"));
         QCOMPARE(macStep(true, true), QStringLiteral("ups=1 failures=0"));
-        // None of those attempts replaced the original
-        net.apply(false);
+
+        // Leaving Red Team brings the real MAC back (no attempt replaced the saved one),
+        // so the record of random ones goes too
+        QVERIFY(net.has("run/mac-up"));
+        net.clearLog();
+        QCOMPARE(net.apply(false).code, 0);
+        QCOMPARE(net.log().count(QStringLiteral("up Wired")), 1);
         QCOMPARE(net.mac("Wired"), QString());
+        QVERIFY(!net.has("run/mac-up"));
+
+        // A record that outlived its random MAC must not make a retry skip the link
+        net.put("run/mac-up", "Wired\n");
+        QCOMPARE(macStep(true, true), QStringLiteral("ups=1 failures=0"));
     }
 
     void linkThatCannotBeRandomisedFailsTheApply()
