@@ -209,6 +209,7 @@ static void testApps(const std::wstring& dummy)
     os.graceMs = 2500;
     std::vector<std::wstring> ask = names;
     ask.push_back(L"nothere.exe");
+    for (const auto& a : list) CHECK(!isProtectedApp(a.exe) && a.name.find(L"Defender") == std::wstring::npos);
     const auto found = os.findApps(ask);
     CHECK(found.size() == 4);
     const auto res = os.closeApps(ask);
@@ -257,8 +258,9 @@ static void testPowerPlan()
 }
 
 // What Windows itself says about graphics cards, to compare with what Meters makes of it
-static void showGpuSources()
+static bool showGpuSources()
 {
+    bool counters = false;
     IDXGIFactory1* f = nullptr;
     if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&f)))) {
         IDXGIAdapter1* a = nullptr;
@@ -287,13 +289,23 @@ static void showGpuSources()
         std::printf("pdh: %ls add %08lx collect %08lx %08lx size %08lx (%lu bytes) get %08lx, %lu items\n", path, add, one, two, size, bytes, get, n);
         for (DWORD i = 0; get == 0 && i < n && i < 3; ++i)
             std::printf("pdh:   '%ls' status %08lx value %f\n", it[i].szName, it[i].FmtValue.CStatus, it[i].FmtValue.doubleValue);
+        counters = get == 0 && n > 0;
         PdhCloseQuery(q);
     }
+    return counters;
 }
 
 static void testMeters()
 {
-    showGpuSources();
+    if (showGpuSources()) {
+        Meters soft(true);
+        soft.sample(true);
+        Sleep(500);
+        const Sample g = soft.sample(true);
+        std::printf("meters: software renderer gpu %d%%, memory found %d\n", g.gpu, g.vramFound);
+        CHECK(g.gpu >= 0 && g.vramFound);
+    } else
+        std::printf("skip: no GPU counters here\n");
     Meters m;
     m.sample(true);
     Sleep(500);

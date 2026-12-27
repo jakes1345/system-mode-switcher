@@ -35,18 +35,20 @@ struct Sample {
     uint64_t ram = 0, ramTotal = 0;
     uint64_t commit = 0, commitLimit = 0;
     uint64_t vram = 0, vramTotal = 0, vramShared = 0;
-    bool vramKnown = false;
+    bool vramFound = false;  // Windows has numbers for this card
+    bool vramKnown = false;  // ... and the card has memory of its own
 };
 
 class Meters {
 public:
-    Meters();
+    // softwareOnly picks Windows' software renderer: test machines have no real card, but it has the same counters
+    explicit Meters(bool softwareOnly = false);
     ~Meters();
     Sample sample(bool withGpuLoad);
     const std::wstring& gpuName() const { return m_gpuName; }
 
 private:
-    void findGpu();
+    void findGpu(bool softwareOnly);
     PDH_HQUERY m_memQuery = nullptr, m_loadQuery = nullptr;
     PDH_HCOUNTER m_dedicated = nullptr, m_shared = nullptr, m_engines = nullptr;
     std::wstring m_gpuName, m_luid;

@@ -18,6 +18,7 @@ using std::min;
 #include <iterator>
 #include <memory>
 #include <thread>
+#include <utility>
 
 using namespace citadel;
 
@@ -310,25 +311,17 @@ void drawButton(const DRAWITEMSTRUCT& d)
 
 // ── Lists ───────────────────────────────────────────────────────────────────
 
-void setCell(HWND list, int row, int col, const std::wstring& s)
-{
-    wchar_t cur[256] = {};
-    ListView_GetItemText(list, row, col, cur, int(std::size(cur)));
-    if (s != cur) ListView_SetItemText(list, row, col, const_cast<wchar_t*>(s.c_str()));
-}
-
-void addRow(HWND list, int row, const std::wstring& name, const std::wstring& second, const std::wstring& third, bool on)
+void addRow(HWND list, int row, const std::wstring& name, bool on)
 {
     LVITEMW it{};
     it.mask = LVIF_TEXT;
     it.iItem = row;
     it.pszText = const_cast<wchar_t*>(name.c_str());
     ListView_InsertItem(list, &it);
-    ListView_SetItemText(list, row, 1, const_cast<wchar_t*>(second.c_str()));
-    if (!third.empty()) ListView_SetItemText(list, row, 2, const_cast<wchar_t*>(third.c_str()));
     ListView_SetCheckState(list, row, on);
 }
 
+void fitColumns();
 std::wstring memoryText(const Row& r) { return r.running ? formatBytes(r.bytes) : L"not running"; }
 
 void rebuildAppList()
@@ -337,8 +330,9 @@ void rebuildAppList()
     SendMessageW(g.apps, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(g.apps);
     for (size_t i = 0; i < g.rows.size(); ++i)
-        addRow(g.apps, int(i), g.rows[i].name, memoryText(g.rows[i]), appNote(g.rows[i].exe), g.cfg.hasApp(g.rows[i].exe));
+        addRow(g.apps, int(i), g.rows[i].name, g.cfg.hasApp(g.rows[i].exe));
     SendMessageW(g.apps, WM_SETREDRAW, TRUE, 0);
+    fitColumns();
     InvalidateRect(g.apps, nullptr, TRUE);
     g.filling = false;
 }
@@ -367,22 +361,23 @@ void mergeApps(const std::vector<AppInfo>& apps, bool resort)
 
     const bool same = next.size() == g.rows.size() &&
                       std::equal(next.begin(), next.end(), g.rows.begin(), [](const Row& a, const Row& b) { return a.exe == b.exe; });
-    g.rows = std::move(next);
+    const std::vector<Row> old = std::exchange(g.rows, std::move(next));
     if (!same) rebuildAppList();
     else
-        for (size_t i = 0; i < g.rows.size(); ++i) setCell(g.apps, int(i), 1, memoryText(g.rows[i]));
+        for (size_t i = 0; i < g.rows.size(); ++i)
+            if (memoryText(old[i]) != memoryText(g.rows[i])) ListView_RedrawItems(g.apps, int(i), int(i));
 }
 
 void fillOptions()
 {
     g.filling = true;
     ListView_DeleteAllItems(g.options);
-    addRow(g.options, 0, L"High performance power plan", L"", L"", g.cfg.powerPlan);
-    addRow(g.options, 1, L"Reopen closed apps afterwards", L"", L"", g.cfg.reopen);
+    addRow(g.options, 0, L"High performance power plan", g.cfg.powerPlan);
+    addRow(g.options, 1, L"Reopen closed apps afterwards", g.cfg.reopen);
     g.optionServices.clear();
     for (const auto& s : knownServices())
         if (serviceExists(s.id)) {
-            addRow(g.options, 2 + int(g.optionServices.size()), s.name, s.note, L"", g.cfg.hasService(s.id));
+            addRow(g.options, 2 + int(g.optionServices.size()), s.name, g.cfg.hasService(s.id));
             g.optionServices.push_back(s.id);
         }
     g.filling = false;
@@ -399,6 +394,32 @@ void onCheck(HWND list, int row)
     }
     g.engine->saveConfig(g.cfg);
     InvalidateRect(g.wnd, nullptr, FALSE);
+}
+
+// The lists have a single real column, because Windows' dark theme draws lines between columns.
+// Everything after the checkbox is painted here.
+void drawRow(HWND list, HDC dc, int row, bool focus)
+{
+    RECT r{};
+    wchar_t name[256] = {};
+    ListView_GetItemRect(list, row, &r, LVIR_LABEL);
+    ListView_GetItemText(list, row, 0, name, int(std::size(name)));
+    HBRUSH bg = CreateSolidBrush(focus ? kSurface : kPanel);
+    FillRect(dc, &r, bg);
+    DeleteObject(bg);
+    r.left += px(4);
+    r.right -= px(6);
+    if (list == g.options) {
+        const bool admin = row >= 2;
+        if (admin) text(dc, L"asks for admin", r, g.fText, kText2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        text(dc, name, {r.left, r.top, r.right - (admin ? px(100) : 0), r.bottom}, g.fText, kText);
+    } else if (row < int(g.rows.size())) {
+        const Row& a = g.rows[row];
+        const int note = r.right - px(120), memory = note - px(96);
+        text(dc, appNote(a.exe), {note, r.top, r.right, r.bottom}, g.fText, kAmber);
+        text(dc, memoryText(a), {memory, r.top, note - px(12), r.bottom}, g.fText, a.running ? kText2 : kMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        text(dc, name, {r.left, r.top, memory, r.bottom}, g.fText, a.running ? kText : kMuted);
+    }
 }
 
 LRESULT onListNotify(NMHDR* n)
@@ -423,16 +444,23 @@ LRESULT onListNotify(NMHDR* n)
             d->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_FOCUS | CDIS_HOT);
             d->clrTextBk = focus ? kSurface : kPanel;
             d->clrText = kText;
-            return CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT;
+            return CDRF_NOTIFYPOSTPAINT | CDRF_NEWFONT;
         }
-        if (d->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
-            const size_t row = d->nmcd.dwItemSpec;
-            const bool idle = n->hwndFrom == g.apps && row < g.rows.size() && !g.rows[row].running;
-            d->clrText = idle ? kMuted : d->iSubItem == 0 ? kText : d->iSubItem == 2 ? kAmber : kText2;
-            return CDRF_NEWFONT;
+        if (d->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
+            const int row = int(d->nmcd.dwItemSpec);
+            drawRow(n->hwndFrom, d->nmcd.hdc, row, GetFocus() == n->hwndFrom && ListView_GetItemState(n->hwndFrom, row, LVIS_FOCUSED));
         }
     }
     return 0;
+}
+
+void fitColumns()
+{
+    for (HWND h : {g.apps, g.options}) {
+        RECT c;
+        GetClientRect(h, &c);  // already without the scrollbar, when there is one
+        ListView_SetColumnWidth(h, 0, c.right);
+    }
 }
 
 // A scrollbar only when the text needs one
@@ -468,12 +496,7 @@ void placeControls()
     MoveWindow(g.labelLog, l.side.left, logTop - px(26), sideW, px(18), TRUE);
     MoveWindow(g.log, l.side.left + in, logTop + in, sideW - 2 * in, l.side.bottom - logTop - 2 * in, TRUE);
 
-    const int scroll = GetSystemMetricsForDpi(SM_CXVSCROLL, g.dpi), listW = l.list.right - l.list.left - 2 * in - scroll;
-    ListView_SetColumnWidth(g.apps, 0, listW - px(86) - px(150));
-    ListView_SetColumnWidth(g.apps, 1, px(86));
-    ListView_SetColumnWidth(g.apps, 2, px(150));
-    ListView_SetColumnWidth(g.options, 0, sideW - 2 * in - px(108));
-    ListView_SetColumnWidth(g.options, 1, px(100));
+    fitColumns();
     fitLog();
     InvalidateRect(g.wnd, nullptr, FALSE);
 }
@@ -507,13 +530,10 @@ HWND makeList(int id)
     ListView_SetTextBkColor(h, kPanel);
     ListView_SetTextColor(h, kText);
     SetWindowTheme(h, L"DarkMode_Explorer", nullptr);
-    for (int i = 0; i < (id == ID_APPS ? 3 : 2); ++i) {
-        LVCOLUMNW c{};
-        c.mask = LVCF_WIDTH | LVCF_FMT;
-        c.fmt = i == 1 && id == ID_APPS ? LVCFMT_RIGHT : LVCFMT_LEFT;
-        c.cx = 50;
-        ListView_InsertColumn(h, i, &c);
-    }
+    LVCOLUMNW c{};
+    c.mask = LVCF_WIDTH;
+    c.cx = 50;
+    ListView_InsertColumn(h, 0, &c);
     return h;
 }
 
@@ -882,8 +902,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show)
     wc.lpszClassName = kClass;
     RegisterClassExW(&wc);
     const int dpi = int(GetDpiForSystem());
-    CreateWindowExW(0, kClass, kTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-                    MulDiv(940, dpi, 96), MulDiv(700, dpi, 96), nullptr, nullptr, inst, nullptr);
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const int width = min(MulDiv(940, dpi, 96), int(work.right - work.left)), height = min(MulDiv(700, dpi, 96), int(work.bottom - work.top));
+    CreateWindowExW(0, kClass, kTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, (work.left + work.right - width) / 2,
+                    (work.top + work.bottom - height) / 2, width, height, nullptr, nullptr, inst, nullptr);
     if (!g.wnd) return 1;
     placeControls();
     ShowWindow(g.wnd, show);

@@ -72,7 +72,11 @@ std::vector<Proc> userProcesses()
         Handle p(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID));
         if (!p) continue;
         std::wstring path = processPath(p.h);
-        if (path.empty() || lower(path).compare(0, windowsFolder().size(), windowsFolder()) == 0) continue;
+        const std::wstring where = lower(path);
+        // Defender and AMD Adrenalin run several helpers, under names that change: go by folder
+        if (where.empty() || where.compare(0, windowsFolder().size(), windowsFolder()) == 0 ||
+            where.find(L"\\windows defender") != std::wstring::npos || where.find(L"\\amd\\cnext\\") != std::wstring::npos)
+            continue;
         std::wstring exe = lower(fileName(path));
         if (isProtectedApp(exe)) continue;
         out.push_back({e.th32ProcessID, std::move(path), std::move(exe)});
@@ -404,14 +408,14 @@ std::wstring cpuName()
 }
 
 // The card with the most memory of its own: a Ryzen's built-in graphics would otherwise win on some boards
-void Meters::findGpu()
+void Meters::findGpu(bool softwareOnly)
 {
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) return;
     IDXGIAdapter1* a = nullptr;
     for (UINT i = 0; factory->EnumAdapters1(i, &a) == S_OK; ++i) {
         DXGI_ADAPTER_DESC1 d{};
-        if (SUCCEEDED(a->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+        if (SUCCEEDED(a->GetDesc1(&d)) && bool(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == softwareOnly &&
             (m_gpuName.empty() || d.DedicatedVideoMemory > m_vramTotal)) {
             m_gpuName = d.Description;
             m_vramTotal = d.DedicatedVideoMemory;
@@ -425,9 +429,9 @@ void Meters::findGpu()
     factory->Release();
 }
 
-Meters::Meters()
+Meters::Meters(bool softwareOnly)
 {
-    findGpu();
+    findGpu(softwareOnly);
     if (PdhOpenQueryW(nullptr, 0, &m_memQuery) == ERROR_SUCCESS) {
         PdhAddEnglishCounterW(m_memQuery, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &m_dedicated);
         PdhAddEnglishCounterW(m_memQuery, L"\\GPU Adapter Memory(*)\\Shared Usage", 0, &m_shared);
@@ -507,6 +511,7 @@ Sample Meters::sample(bool withGpuLoad)
         });
         s.vram = uint64_t(dedicated);
         s.vramShared = uint64_t(shared);
+        s.vramFound = found;
         s.vramKnown = found && m_vramTotal > 0;
     }
 

@@ -215,10 +215,10 @@ bool readFile(const std::wstring& path, std::string* out)
 const std::vector<ServiceInfo>& knownServices()
 {
     static const std::vector<ServiceInfo> list{
-        {L"WSearch", L"Pause Windows Search indexing", L"asks for admin"},
-        {L"SysMain", L"Pause SysMain (app preloading)", L"asks for admin"},
-        {L"DiagTrack", L"Pause Windows diagnostics", L"asks for admin"},
-        {L"Spooler", L"Pause printing", L"asks for admin"},
+        {L"WSearch", L"Pause Windows Search indexing"},
+        {L"SysMain", L"Pause SysMain (app preloading)"},
+        {L"DiagTrack", L"Pause Windows diagnostics"},
+        {L"Spooler", L"Pause printing"},
     };
     return list;
 }
@@ -250,9 +250,9 @@ bool isProtectedApp(const std::wstring& exe)
         // Anti-cheat: Vanguard needs a reboot once its tray app is closed
         L"vgtray", L"vgc", L"easyanticheat", L"beservice", L"beclient", L"faceit",
         // Security and audio
-        L"msmpeng", L"securityhealth", L"rtkaud", L"ravbg", L"nahimic",
+        L"msmpeng", L"mpdefender", L"securityhealth", L"rtkaud", L"ravbg", L"nahimic",
         // Parts of other programs: closing one breaks its owner
-        L"msedgewebview2", L"steamwebhelper", L"steamservice", L"gameoverlayui", L"gamebar",
+        L"msedgewebview2", L"steamwebhelper", L"steamservice", L"gameoverlayui", L"gamebar", L"openconsole",
     };
     return startsWithAny(exe, list);
 }

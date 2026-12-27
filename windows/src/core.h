@@ -53,7 +53,6 @@ State parseState(const std::string& text);
 struct ServiceInfo {
     const wchar_t* id;
     const wchar_t* name;
-    const wchar_t* note;
 };
 const std::vector<ServiceInfo>& knownServices();  // the only services Citadel will ever touch
 bool isKnownService(const std::wstring& id);
