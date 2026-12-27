@@ -51,6 +51,10 @@ ApplyRequest applyRequestForThisHost();
 
 QString buildApplyScript(const ApplyRequest& req);
 
+// The network part of a full apply: MAC, Tor routing, SSH reject and Bluetooth for
+// a stealth profile, or undoing them for any other. Needs the prelude.
+QString networkStep(const ApplyRequest& req);
+
 // The bash prelude every script starts with (helpers: citadel_fail, citadel_pids...)
 QString scriptPrelude();
 

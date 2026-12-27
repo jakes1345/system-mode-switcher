@@ -27,6 +27,9 @@ citadel_warn() { echo "WARNING: $*" >&2; CITADEL_WARNINGS=$((CITADEL_WARNINGS + 
 # Values the user had before Citadel changed them, kept for this boot only
 CITADEL_STATE=/run/citadel/prev-state
 mkdir -p -m 0700 "$CITADEL_STATE" 2>/dev/null || true
+# The same for changes that outlive a reboot: MAC settings (NetworkManager saves
+# them) and the Bluetooth block (systemd-rfkill puts it back)
+CITADEL_KEEP=${CITADEL_STATE_DIR:-/var/lib/obsidian-citadel}/prev-state
 
 # Write a value to a kernel/cgroup file.
 # 0 = written, 1 = the kernel rejected it, 2 = file absent (not applicable here)
@@ -120,6 +123,17 @@ citadel_start_unit() {
     for t in $(citadel_triggers "$1"); do systemctl start "$t" 2>/dev/null || true; done
     systemctl start "$1" || citadel_fail "start $1"
 }
+
+# Is Tor itself (not some other program) on both ports the redirects need?
+citadel_tor_listening() {
+    ss -ltnpH 'sport = :9040' 2>/dev/null | grep -q '"tor"' && ss -lunpH 'sport = :5353' 2>/dev/null | grep -q '"tor"'
+}
+# Is the original MAC setting of connection $1 already saved?
+citadel_mac_saved() {
+    local conn rest
+    while IFS=$'\t' read -r conn rest; do [ "$conn" = "$1" ] && return 0; done 2>/dev/null < "$CITADEL_KEEP/mac"
+    return 1
+}
 )BASH";
 
 QString q(const QString& s) { return shellQuote(s); }
@@ -144,6 +158,20 @@ QString asUserPrefix(const ApplyRequest& req)
 }
 
 QString sh(const char* bash) { return QString::fromUtf8(bash); }
+
+// tor.service, tor@default.service...
+bool isTorUnit(const QString& unit)
+{
+    static const QRegularExpression re(QStringLiteral("^tor(@[^.]*)?(\\.service)?$"));
+    return re.match(unit).hasMatch();
+}
+
+// A stealth profile needs Tor up before networkStep() checks its ports, so that
+// step starts it instead of the service list at the end
+bool startsInNetworkStep(const ApplyRequest& req, const QString& unit)
+{
+    return req.fullApply && req.tweaks.stealthMode && isTorUnit(unit);
+}
 
 // GPU power limit in watts, or the card's default when unset. A requested
 // limit that can't be set counts as a failure.
@@ -193,8 +221,9 @@ done)BASH");
 // Kernel/hardware tuning of a full apply. Values are interpolated into a root
 // script, so the hub sanitizes them first (governor/THP from fixed sets, ints).
 // Every change saves what the user had so the leave branch can put it back.
-void appendTuning(QStringList& L, const TweakConfig& t, bool retry)
+void appendTuning(QStringList& L, const ApplyRequest& req)
 {
+    const TweakConfig& t = req.tweaks;
     // CPU frequency governor and energy/performance preference
     if (!t.cpuGovernor.isEmpty())
         L << sh(R"BASH(req=%1
@@ -431,7 +460,7 @@ done)BASH");
 for d in /sys/class/nvme/nvme[0-9]*/device/power; do citadel_restore "$d/pm_qos_latency_tolerance_us"; done)BASH");
 
     // Red Team: drop the page cache and cycle swap (once, not on every retry)
-    if (t.clearRamOnExit && !retry)
+    if (t.clearRamOnExit && !req.retry)
         L << sh(R"BASH(echo "SHADOW PROTOCOL: Wiping PageCache and Swap Space to eliminate forensics..."
 sync && echo 3 > /proc/sys/vm/drop_caches || citadel_warn "drop_caches failed"
 { swapoff -a && swapon -a; } || citadel_warn "swap cycle failed (not enough free RAM?)")BASH");
@@ -544,54 +573,7 @@ for s in "$CITADEL_STATE"/nice-gs-*; do
     rm -f "$s"
 done)BASH");
 
-    // Network stealth: MAC, transparent Tor routing, SSH reject, Bluetooth radio
-    if (t.stealthMode) {
-        L << sh(R"BASH(echo "STEALTH_MODE ACTIVE: Randomizing MAC on every Wi-Fi and Ethernet link..."
-while IFS=: read -r dev type; do
-    case "$type" in wifi) prop=802-11-wireless.cloned-mac-address ;; ethernet) prop=802-3-ethernet.cloned-mac-address ;; *) continue ;; esac
-    conn=$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)
-    [ -n "$conn" ] || continue
-%1    if ! grep -qF "$conn"$'\t' "$CITADEL_STATE/mac" 2>/dev/null; then
-        printf '%s\t%s\t%s\n' "$conn" "$prop" "$(nmcli -g "$prop" connection show "$conn" 2>/dev/null)" >> "$CITADEL_STATE/mac"
-    fi
-    nmcli connection modify "$conn" "$prop" random || { citadel_warn "MAC randomisation failed on $dev"; continue; }
-    nmcli connection up "$conn" >/dev/null 2>&1 || citadel_warn "$dev did not reconnect"
-    echo "STEALTH_MODE: $dev ($type) now $(cat /sys/class/net/$dev/address 2>/dev/null)"
-done < <(nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
-echo "Network: Transparent Tor Routing..."
-tor_uid=$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || id -u _tor 2>/dev/null)
-if [ -z "$tor_uid" ] || ! ss -ltnpH 'sport = :9040' 2>/dev/null | grep -q '"tor"' || ! ss -lunpH 'sport = :5353' 2>/dev/null | grep -q '"tor"'; then
-    citadel_fail "Tor is not listening on TransPort 9040 and DNSPort 5353 (or no tor user); traffic NOT redirected"
-else
-    iptables -t nat -C OUTPUT -o lo -j RETURN 2>/dev/null || iptables -t nat -I OUTPUT 1 -o lo -j RETURN
-    iptables -t nat -C OUTPUT -m owner --uid-owner "$tor_uid" -j RETURN 2>/dev/null || iptables -t nat -I OUTPUT 1 -m owner --uid-owner "$tor_uid" -j RETURN
-    iptables -t nat -C OUTPUT -p tcp --syn -j REDIRECT --to-ports 9040 2>/dev/null || iptables -t nat -A OUTPUT -p tcp --syn -j REDIRECT --to-ports 9040 || citadel_fail "Tor TCP redirect"
-    iptables -t nat -C OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353 || citadel_fail "Tor DNS redirect"
-fi
-iptables -C INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset || citadel_warn "SSH reject rule"
-if ! rfkill list bluetooth 2>/dev/null | grep -q 'Soft blocked: yes'; then touch "$CITADEL_STATE/bt-blocked"; fi
-rfkill block bluetooth 2>/dev/null || true)BASH")
-                 // A retry must not drop links that already got their random MAC
-                 .arg(retry ? QStringLiteral("    [ \"$(nmcli -g \"$prop\" connection show \"$conn\" 2>/dev/null)\" = random ] && continue\n")
-                            : QString());
-    } else {
-        L << sh(R"BASH(if [ -r "$CITADEL_STATE/mac" ]; then
-    while IFS=$'\t' read -r conn prop prev; do
-        case "$prop" in 802-*) ;; *) prev=$prop; prop=802-11-wireless.cloned-mac-address ;; esac  # pre-Ethernet state files
-        nmcli connection modify "$conn" "$prop" "$prev" 2>/dev/null || { citadel_warn "could not restore MAC setting of '$conn'"; continue; }
-        nmcli connection up "$conn" >/dev/null 2>&1 || citadel_warn "'$conn' did not reconnect with its real MAC"
-    done < "$CITADEL_STATE/mac"
-    rm -f "$CITADEL_STATE/mac"
-fi
-echo "Network: Normal routing (No Tor)..."
-while iptables -t nat -D OUTPUT -p tcp --syn -j REDIRECT --to-ports 9040 2>/dev/null; do :; done
-while iptables -t nat -D OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null; do :; done
-while iptables -t nat -D OUTPUT -o lo -j RETURN 2>/dev/null; do :; done
-tor_uid=$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || id -u _tor 2>/dev/null)
-[ -n "$tor_uid" ] && while iptables -t nat -D OUTPUT -m owner --uid-owner "$tor_uid" -j RETURN 2>/dev/null; do :; done
-while iptables -D INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset 2>/dev/null; do :; done
-if [ -e "$CITADEL_STATE/bt-blocked" ]; then rfkill unblock bluetooth 2>/dev/null || true; rm -f "$CITADEL_STATE/bt-blocked"; fi)BASH");
-    }
+    L << networkStep(req);
 
     // Gaming: protect running games from the OOM killer
     if (t.gpuPerformance)
@@ -686,6 +668,92 @@ ApplyRequest applyRequestForThisHost()
     return req;
 }
 
+QString networkStep(const ApplyRequest& req)
+{
+    QStringList L;
+    // Updated while a stealth profile was on: take over what the older script saved
+    L << sh(R"BASH(for f in mac bt-blocked; do
+    [ -e "$CITADEL_STATE/$f" ] && [ ! -e "$CITADEL_KEEP/$f" ] || continue
+    mkdir -p -m 0700 "$CITADEL_KEEP" && mv "$CITADEL_STATE/$f" "$CITADEL_KEEP/$f"
+done)BASH");
+
+    if (req.tweaks.stealthMode) {
+        // Tor first: it comes up while the links reconnect
+        for (const QString& unit : req.servicesToStart)
+            if (startsInNetworkStep(req, unit))
+                L << QStringLiteral("citadel_start_unit ") + q(unit);
+        // An original is saved once, before the first change. `random` is never saved: it is
+        // either Citadel's own from before a reboot, or the user's and needs no undoing.
+        L << sh(R"BASH(echo "STEALTH_MODE ACTIVE: Randomizing MAC on every Wi-Fi and Ethernet link..."
+mkdir -p -m 0700 "$CITADEL_KEEP" || citadel_warn "cannot create $CITADEL_KEEP; leaving this mode won't restore MAC and Bluetooth"
+while IFS=: read -r dev type; do
+    case "$type" in wifi) prop=802-11-wireless.cloned-mac-address ;; ethernet) prop=802-3-ethernet.cloned-mac-address ;; *) continue ;; esac
+    conn=$(nmcli -e no -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)
+    [ -n "$conn" ] || continue
+    cur=$(nmcli -e no -g "$prop" connection show "$conn" 2>/dev/null) || { citadel_warn "could not read the MAC setting of '$conn'; $dev not randomised"; continue; }
+%1    if [ "$cur" != random ] && ! citadel_mac_saved "$conn"; then
+        printf '%s\t%s\t%s\n' "$conn" "$prop" "$cur" >> "$CITADEL_KEEP/mac" || citadel_warn "could not save the MAC setting of '$conn'"
+    fi
+    nmcli connection modify "$conn" "$prop" random || { citadel_warn "MAC randomisation failed on $dev"; continue; }
+    nmcli connection up "$conn" >/dev/null 2>&1 || citadel_warn "$dev did not reconnect"
+    echo "STEALTH_MODE: $dev ($type) now $(cat /sys/class/net/$dev/address 2>/dev/null)"
+done < <(nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
+echo "Network: Transparent Tor Routing..."
+tor_uid=$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || id -u _tor 2>/dev/null)
+# Just started, Tor may need a moment to open its ports: give it up to 10 s
+for ((n = 0; n < 20; n++)); do
+    { [ -z "$tor_uid" ] || citadel_tor_listening; } && break
+    sleep 0.5
+done
+if [ -z "$tor_uid" ] || ! citadel_tor_listening; then
+    citadel_fail "Tor is not listening on TransPort 9040 and DNSPort 5353 (or no tor user); traffic NOT redirected"
+else
+    iptables -t nat -C OUTPUT -o lo -j RETURN 2>/dev/null || iptables -t nat -I OUTPUT 1 -o lo -j RETURN
+    iptables -t nat -C OUTPUT -m owner --uid-owner "$tor_uid" -j RETURN 2>/dev/null || iptables -t nat -I OUTPUT 1 -m owner --uid-owner "$tor_uid" -j RETURN
+    iptables -t nat -C OUTPUT -p tcp --syn -j REDIRECT --to-ports 9040 2>/dev/null || iptables -t nat -A OUTPUT -p tcp --syn -j REDIRECT --to-ports 9040 || citadel_fail "Tor TCP redirect"
+    iptables -t nat -C OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353 || citadel_fail "Tor DNS redirect"
+fi
+iptables -C INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset || citadel_warn "SSH reject rule"
+if bt=$(rfkill list bluetooth 2>/dev/null); then
+    case "$bt" in *'Soft blocked: yes'*) ;; *) touch "$CITADEL_KEEP/bt-blocked" ;; esac
+    rfkill block bluetooth 2>/dev/null || true
+fi)BASH")
+                 // A retry must not drop links that already got their random MAC
+                 .arg(req.retry ? QStringLiteral("    [ \"$cur\" = random ] && continue\n") : QString());
+        return L.join(u'\n');
+    }
+
+    // What could not be put back stays saved for the next apply
+    L << sh(R"BASH(if [ -r "$CITADEL_KEEP/mac" ]; then
+    left=""
+    while IFS=$'\t' read -r conn prop prev; do
+        case "$prop" in 802-*) ;; *) prev=$prop; prop=802-11-wireless.cloned-mac-address ;; esac  # pre-Ethernet state files
+        nmcli connection modify "$conn" "$prop" "$prev" 2>/dev/null
+        case $? in
+            0) ;;
+            10) continue ;;  # the connection was deleted since
+            *) citadel_warn "could not restore MAC setting of '$conn'"
+               left+="$conn"$'\t'"$prop"$'\t'"$prev"$'\n'; continue ;;
+        esac
+        # Reconnect only links in use: bringing up another saved network would switch to it
+        nmcli -e no -g NAME connection show --active 2>/dev/null | grep -qxF -- "$conn" || continue
+        nmcli connection up "$conn" >/dev/null 2>&1 || citadel_warn "'$conn' did not reconnect with its real MAC"
+    done < "$CITADEL_KEEP/mac"
+    if [ -n "$left" ]; then printf '%s' "$left" > "$CITADEL_KEEP/mac"; else rm -f "$CITADEL_KEEP/mac"; fi
+fi
+echo "Network: Normal routing (No Tor)..."
+while iptables -t nat -D OUTPUT -p tcp --syn -j REDIRECT --to-ports 9040 2>/dev/null; do :; done
+while iptables -t nat -D OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null; do :; done
+while iptables -t nat -D OUTPUT -o lo -j RETURN 2>/dev/null; do :; done
+tor_uid=$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || id -u _tor 2>/dev/null)
+[ -n "$tor_uid" ] && while iptables -t nat -D OUTPUT -m owner --uid-owner "$tor_uid" -j RETURN 2>/dev/null; do :; done
+while iptables -D INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset 2>/dev/null; do :; done
+if [ -e "$CITADEL_KEEP/bt-blocked" ]; then
+    if rfkill unblock bluetooth 2>/dev/null; then rm -f "$CITADEL_KEEP/bt-blocked"; else citadel_warn "could not turn Bluetooth back on"; fi
+fi)BASH");
+    return L.join(u'\n');
+}
+
 QString buildApplyScript(const ApplyRequest& req)
 {
     QStringList L{QStringLiteral("#!/bin/bash"), scriptPrelude()};
@@ -696,7 +764,7 @@ QString buildApplyScript(const ApplyRequest& req)
 
     if (req.fullApply) {
         L << QStringLiteral("echo 'CITADEL ORCHESTRATION STARTING...'");
-        appendTuning(L, req.tweaks, req.retry);
+        appendTuning(L, req);
         // Lift runtime masks left by earlier profiles on units this one doesn't stop
         if (!req.servicesToUnmask.isEmpty()) {
             QStringList units;
@@ -745,7 +813,8 @@ QString buildApplyScript(const ApplyRequest& req)
     for (const QString& svc : req.servicesToFreeze)
         L << QStringLiteral("systemctl freeze %1 || citadel_fail %2").arg(q(svc), q(QStringLiteral("freeze ") + svc));
     for (const QString& svc : req.servicesToStart)
-        L << QStringLiteral("citadel_start_unit ") + q(svc);
+        if (!startsInNetworkStep(req, svc))
+            L << QStringLiteral("citadel_start_unit ") + q(svc);
 
     for (const auto& proc : req.processesToStart) {
         L << QStringLiteral("citadel_write 0 %1/cgroup.freeze || true").arg(cryoCgroup(proc.id));

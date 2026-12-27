@@ -124,6 +124,121 @@ const QStringList kBystanders{
     QStringLiteral("tail -f /var/log/llama-server.log"),
 };
 
+// A pretend machine for networkStep(): every command it runs is a fake that keeps
+// its state in a temp directory, so nothing here reaches the real network.
+struct FakeNet {
+    QTemporaryDir dir;
+
+    FakeNet()
+    {
+        for (const char* d : {"run", "var", "nm"})
+            QDir(dir.path()).mkpath(QLatin1String(d));
+        put("devices", "wlan0:wifi:Cafe: guest\neth0:ethernet:Wired\nlo:loopback:lo\n");
+        put("active", "Cafe: guest\nWired\nlo\n");
+        put("bt", "no");
+        setMac("Cafe: guest", "AA:BB:CC:00:11:22");
+        setMac("Wired", "");
+    }
+
+    void put(const char* name, const QByteArray& v) const { writeFile(dir.filePath(QLatin1String(name)), v); }
+    QString get(const char* name) const { return readTextFile(dir.filePath(QLatin1String(name))); }
+    bool has(const char* name) const { return QFile::exists(dir.filePath(QLatin1String(name))); }
+    void setMac(const char* conn, const QByteArray& v) const { put(qPrintable(QStringLiteral("nm/") + QLatin1String(conn)), v); }
+    QString mac(const char* conn) const { return get(qPrintable(QStringLiteral("nm/") + QLatin1String(conn))).trimmed(); }
+    QStringList log() const { return get("log").split(u'\n', Qt::SkipEmptyParts); }
+    void clearLog() const { QFile::remove(dir.filePath(QStringLiteral("log"))); }
+
+    // /run is emptied; settings NetworkManager saved and the rfkill block come back
+    void reboot() const
+    {
+        QDir(dir.filePath(QStringLiteral("run"))).removeRecursively();
+        QDir(dir.path()).mkpath(QStringLiteral("run"));
+        for (const char* f : {"rules", "tor", "ss-calls"})
+            QFile::remove(dir.filePath(QLatin1String(f)));
+        clearLog();
+    }
+
+    BashRun apply(bool stealth, bool retry = false, const QHash<QString, QString>& env = {}) const
+    {
+        ApplyRequest r;
+        r.gpu = GpuVendor::Unknown;
+        r.tweaks.stealthMode = stealth;
+        r.retry = retry;
+        if (stealth && !has("tor"))
+            r.servicesToStart << QStringLiteral("snort.service") << QStringLiteral("tor@default.service");
+        QString prelude = scriptPrelude();
+        const QString real = QStringLiteral("CITADEL_STATE=/run/citadel/prev-state");
+        if (prelude.count(real) != 1)
+            return {-1, QString(), QStringLiteral("the prelude moved its state directory; refusing to run")};
+        prelude.replace(real, QStringLiteral("CITADEL_STATE=\"$W/run\""));
+        QHash<QString, QString> e = env;
+        e.insert(QStringLiteral("W"), dir.path());
+        e.insert(QStringLiteral("CITADEL_STATE_DIR"), dir.filePath(QStringLiteral("var")));
+        return runWithFakes(prelude + u'\n' + networkStep(r) + QStringLiteral("\nexit \"$CITADEL_FAILURES\"\n"), fakes(), e);
+    }
+
+    static QHash<QString, QString> fakes()
+    {
+        return {
+            // -g escapes ':' unless told `-e no`, like the real one
+            {QStringLiteral("nmcli"), QStringLiteral(R"BASH(
+esc() { if [ -n "$raw" ]; then cat; else sed 's/:/\\:/g'; fi; }
+[ "$1 $2" = "-e no" ] && { raw=1; shift 2; }
+case "$*" in
+    "-t -f DEVICE,TYPE device status") cut -d: -f1,2 "$W/devices" ;;
+    "-g GENERAL.CONNECTION device show "*) sed -n "s/^$5:[a-z]*://p" "$W/devices" | esc ;;
+    "-g NAME connection show --active") esc < "$W/active" ;;
+    "-g 802-"*" connection show "*) [ -e "$W/nm/$5" ] || exit 10; esc < "$W/nm/$5" ;;
+    "connection modify "*)
+        [ "$NM_DOWN" ] && exit 8
+        [ -e "$W/nm/$3" ] || exit 10
+        case "$5" in *\\*) exit 2 ;; esac
+        echo "modify $3 $4 $5" >> "$W/log"; printf '%s' "$5" > "$W/nm/$3" ;;
+    "connection up "*) echo "up $3" >> "$W/log" ;;
+    *) echo "unexpected: nmcli $*" >> "$W/log"; exit 2 ;;
+esac)BASH")},
+            {QStringLiteral("rfkill"), QStringLiteral(R"BASH(
+case "$1" in
+    list) printf '0: hci0: Bluetooth\n\tSoft blocked: %s\n\tHard blocked: no\n' "$(cat "$W/bt")" ;;
+    block) printf yes > "$W/bt" ;;
+    unblock) [ -z "$BT_STUCK" ] || exit 1; printf no > "$W/bt" ;;
+esac)BASH")},
+            {QStringLiteral("systemctl"), QStringLiteral(R"BASH(
+case "$1" in start|stop|unmask|mask) echo "systemctl $*" >> "$W/log" ;; esac
+[ "$*" = "start tor@default.service" ] && [ -z "$TOR_BROKEN" ] && touch "$W/tor"
+exit 0)BASH")},
+            // Tor opens its ports TOR_SLOW calls after it started; DNSPort can be left out
+            {QStringLiteral("ss"), QStringLiteral(R"BASH(
+[ -e "$W/tor" ] || exit 0
+echo x >> "$W/ss-calls"
+[ "$(wc -l < "$W/ss-calls")" -gt "${TOR_SLOW:-0}" ] || exit 0
+case "$*" in
+    *:9040*) echo 'LISTEN 0 4096 127.0.0.1:9040 0.0.0.0:* users:(("tor",pid=1,fd=6))' ;;
+    *:5353*) [ -n "$NO_DNSPORT" ] || echo 'UNCONN 0 0 127.0.0.1:5353 0.0.0.0:* users:(("tor",pid=1,fd=7))' ;;
+esac)BASH")},
+            {QStringLiteral("iptables"), QStringLiteral(R"BASH(
+touch "$W/rules"; args=" $* "
+rule=$(printf '%s' "$args" | sed -E 's/ -[ACDI] ([A-Z]+)( 1 )?/ \1 /; s/  +/ /g')
+case "$args" in
+    *" -C "*) grep -qxF -- "$rule" "$W/rules" ;;
+    *" -D "*) grep -qxF -- "$rule" "$W/rules" || exit 1
+              grep -vxF -- "$rule" "$W/rules" > "$W/rules.new"; mv "$W/rules.new" "$W/rules" ;;
+    *) printf '%s\n' "$rule" >> "$W/rules"; echo "iptables$args" >> "$W/log" ;;
+esac)BASH")},
+            {QStringLiteral("id"), QStringLiteral("echo 999")},
+            {QStringLiteral("sleep"), QStringLiteral("echo \"sleep $*\" >> \"$W/log\"")},
+        };
+    }
+};
+
+int indexOfLine(const QStringList& lines, const char* part)
+{
+    for (int i = 0; i < lines.size(); ++i)
+        if (lines.at(i).contains(QLatin1String(part)))
+            return i;
+    return -1;
+}
+
 }  // namespace
 
 class TestCore : public QObject {
@@ -821,6 +936,201 @@ private slots:
         bash.closeWriteChannel();
         QVERIFY(bash.waitForFinished(10000));
         QCOMPARE(bash.exitCode(), 0);
+    }
+
+    // ── Stealth: Tor start and undo across reboots ──────────────────────────
+
+    void torStartsBeforeThePortsAreChecked()
+    {
+        FakeNet net;
+        BashRun run = net.apply(true);
+        QVERIFY2(run.code == 0, qPrintable(run.err));
+        QVERIFY2(net.get("rules").contains(QLatin1String("--to-ports 9040")), qPrintable(net.get("rules")));
+        QVERIFY(net.get("rules").contains(QLatin1String("--to-ports 5353")));
+        const QStringList log = net.log();
+        const int unmask = indexOfLine(log, "systemctl unmask --runtime tor@default.service");
+        const int start = indexOfLine(log, "systemctl start tor@default.service");
+        QVERIFY(unmask >= 0 && unmask < start);
+        QVERIFY(start < indexOfLine(log, "REDIRECT"));
+        QCOMPARE(indexOfLine(log, "snort"), -1);  // only Tor is brought forward
+        QCOMPARE(indexOfLine(log, "sleep"), -1);  // ports open already: no waiting
+    }
+
+    void applyScriptStartsTorOnce()
+    {
+        ApplyRequest r = request();
+        r.servicesToStart << QStringLiteral("snort.service") << QStringLiteral("tor@default.service");
+        r.servicesToUnmask = r.servicesToStart;
+        r.tweaks.stealthMode = true;
+        const QString start = QStringLiteral("citadel_start_unit tor@default.service");
+        QString s = buildApplyScript(r);
+        QCOMPARE(s.count(start), 1);
+        QVERIFY(s.indexOf(start) < s.indexOf(QLatin1String("Tor is not listening")));
+        QCOMPARE(s.count(QLatin1String("citadel_start_unit snort.service")), 1);
+        // Without the network step in the script, Tor starts with the other services
+        r.fullApply = false;
+        s = buildApplyScript(r);
+        QCOMPARE(s.count(start), 1);
+        r.fullApply = true;
+        r.tweaks.stealthMode = false;
+        QCOMPARE(buildApplyScript(r).count(start), 1);
+    }
+
+    void waitsForTorToOpenItsPorts()
+    {
+        FakeNet net;
+        BashRun run = net.apply(true, false, {{QStringLiteral("TOR_SLOW"), QStringLiteral("5")}});
+        QVERIFY2(run.code == 0, qPrintable(run.err));
+        QVERIFY(indexOfLine(net.log(), "sleep") >= 0);
+        QVERIFY(net.get("rules").contains(QLatin1String("--to-ports 9040")));
+    }
+
+    void torNotListeningStillFails_data()
+    {
+        QTest::addColumn<QString>("fault");
+        QTest::newRow("never comes up") << QStringLiteral("TOR_BROKEN");
+        QTest::newRow("no DNSPort") << QStringLiteral("NO_DNSPORT");
+    }
+
+    void torNotListeningStillFails()
+    {
+        QFETCH(QString, fault);
+        FakeNet net;
+        BashRun run = net.apply(true, false, {{fault, QStringLiteral("1")}});
+        QCOMPARE(run.code, 1);
+        QVERIFY2(run.err.contains(QLatin1String("FAILED: Tor is not listening")), qPrintable(run.err));
+        QVERIFY(!net.get("rules").contains(QLatin1String("REDIRECT")));
+        // Gives up after 10 s
+        double waited = 0;
+        for (const QString& l : net.log())
+            if (l.startsWith(QLatin1String("sleep ")))
+                waited += l.mid(6).toDouble();
+        QVERIFY2(waited > 0 && waited <= 10, qPrintable(QString::number(waited)));
+    }
+
+    void leavingStealthAfterRebootRestoresMacs()
+    {
+        FakeNet net;
+        net.apply(true);
+        QCOMPARE(net.mac("Cafe: guest"), QStringLiteral("random"));
+        QCOMPARE(net.mac("Wired"), QStringLiteral("random"));
+        // Two reboots, each restoring Red Team with the links already on `random`
+        for (int i = 0; i < 2; ++i) {
+            net.reboot();
+            QCOMPARE(net.apply(true).code, 0);
+        }
+        net.reboot();
+        net.clearLog();
+        BashRun run = net.apply(false);
+        QVERIFY2(run.err.isEmpty(), qPrintable(run.err));
+        QCOMPARE(net.mac("Cafe: guest"), QStringLiteral("AA:BB:CC:00:11:22"));
+        QCOMPARE(net.mac("Wired"), QString());
+        QVERIFY(net.log().contains(QStringLiteral("up Cafe: guest")));
+        // Forgotten once restored: a later change of the user's own is left alone
+        net.setMac("Wired", "stable");
+        net.clearLog();
+        net.apply(false);
+        QCOMPARE(net.mac("Wired"), QStringLiteral("stable"));
+        QCOMPARE(indexOfLine(net.log(), "up "), -1);
+    }
+
+    void leavingStealthAfterRebootUnblocksBluetooth()
+    {
+        FakeNet net;
+        net.apply(true);
+        QCOMPARE(net.get("bt"), QStringLiteral("yes"));
+        net.reboot();
+        net.apply(true);
+        net.reboot();
+        net.apply(false);
+        QCOMPARE(net.get("bt"), QStringLiteral("no"));
+        // Forgotten once restored: a block of the user's own stays
+        net.put("bt", "yes");
+        net.apply(false);
+        QCOMPARE(net.get("bt"), QStringLiteral("yes"));
+        net.apply(true);
+        net.reboot();
+        net.apply(false);
+        QCOMPARE(net.get("bt"), QStringLiteral("yes"));
+    }
+
+    void failedUndoIsTriedAgain()
+    {
+        FakeNet net;
+        net.apply(true);
+        BashRun run = net.apply(false, false, {{QStringLiteral("NM_DOWN"), QStringLiteral("1")}, {QStringLiteral("BT_STUCK"), QStringLiteral("1")}});
+        QVERIFY(run.err.contains(QLatin1String("could not restore MAC setting of 'Wired'")));
+        QVERIFY(run.err.contains(QLatin1String("Bluetooth")));
+        run = net.apply(false);
+        QVERIFY2(run.err.isEmpty(), qPrintable(run.err));
+        QCOMPARE(net.mac("Cafe: guest"), QStringLiteral("AA:BB:CC:00:11:22"));
+        QCOMPARE(net.mac("Wired"), QString());
+        QCOMPARE(net.get("bt"), QStringLiteral("no"));
+    }
+
+    void undoSkipsDeletedAndUnusedConnections()
+    {
+        FakeNet net;
+        net.apply(true);
+        QFile::remove(net.dir.filePath(QStringLiteral("nm/Wired")));  // deleted in the meantime
+        net.put("active", "lo\n");                                     // and out of range of the Wi-Fi
+        net.clearLog();
+        BashRun run = net.apply(false);
+        QVERIFY2(run.err.isEmpty(), qPrintable(run.err));
+        QCOMPARE(net.mac("Cafe: guest"), QStringLiteral("AA:BB:CC:00:11:22"));
+        QCOMPARE(indexOfLine(net.log(), "up "), -1);  // would switch the user to that network
+    }
+
+    void eachLinkKeepsItsOwnOriginalMac()
+    {
+        // One name ends in the other: finding one must not count as having saved the other
+        FakeNet net;
+        net.put("devices", "wlan0:wifi:my home\nwlan1:wifi:home\n");
+        net.put("active", "my home\nhome\n");
+        net.setMac("my home", "stable");
+        net.setMac("home", "permanent");
+        net.apply(true);
+        net.apply(false);
+        QCOMPARE(net.mac("my home"), QStringLiteral("stable"));
+        QCOMPARE(net.mac("home"), QStringLiteral("permanent"));
+    }
+
+    void retryAfterRebootLeavesRandomLinksUp()
+    {
+        FakeNet net;
+        net.apply(true);
+        net.reboot();
+        // Restored at boot before Tor was ready, with the cable not plugged in yet
+        net.put("devices", "wlan0:wifi:Cafe: guest\n");
+        QCOMPARE(net.apply(true, false, {{QStringLiteral("TOR_BROKEN"), QStringLiteral("1")}}).code, 1);
+        net.put("devices", "wlan0:wifi:Cafe: guest\neth0:ethernet:New\n");
+        net.put("active", "Cafe: guest\nNew\n");
+        net.setMac("New", "permanent");
+        net.clearLog();
+        BashRun run = net.apply(true, true);
+        QVERIFY2(run.code == 0, qPrintable(run.err));
+        QVERIFY(!net.log().contains(QStringLiteral("up Cafe: guest")));
+        QVERIFY(net.log().contains(QStringLiteral("up New")));
+        net.reboot();
+        net.apply(false);
+        QCOMPARE(net.mac("Cafe: guest"), QStringLiteral("AA:BB:CC:00:11:22"));
+        QCOMPARE(net.mac("New"), QStringLiteral("permanent"));
+        QCOMPARE(net.mac("Wired"), QString());
+    }
+
+    void valuesSavedByAnOlderHubAreStillRestored()
+    {
+        // Updated while Red Team was on: the originals are where the old script put them
+        FakeNet net;
+        net.put("run/mac", "Wired\t802-3-ethernet.cloned-mac-address\tstable\n");
+        net.put("run/bt-blocked", "");
+        net.setMac("Wired", "random");
+        net.put("bt", "yes");
+        net.apply(true);
+        net.reboot();
+        net.apply(false);
+        QCOMPARE(net.mac("Wired"), QStringLiteral("stable"));
+        QCOMPARE(net.get("bt"), QStringLiteral("no"));
     }
 };
 

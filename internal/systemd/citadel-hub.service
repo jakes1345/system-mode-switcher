@@ -26,6 +26,7 @@ Environment="CITADEL_USER=jack"
 RuntimeDirectory=citadel
 RuntimeDirectoryMode=0755
 # Saved pre-tuning values live in /run/citadel/prev-state; keep them across hub restarts (they reset at boot, like sysfs)
+# The MAC settings and Bluetooth state a stealth mode changes don't reset at boot: those are in /var/lib/obsidian-citadel/prev-state
 RuntimeDirectoryPreserve=yes
 Environment="CITADEL_LOG_DIR=/var/log/obsidian-citadel"
 LogsDirectory=obsidian-citadel
