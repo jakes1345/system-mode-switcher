@@ -575,12 +575,15 @@ fi
 iptables -C INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset || citadel_warn "SSH reject rule"
 if ! rfkill list bluetooth 2>/dev/null | grep -q 'Soft blocked: yes'; then touch "$CITADEL_STATE/bt-blocked"; fi
 rfkill block bluetooth 2>/dev/null || true)BASH")
-                 // A retry leaves links connected that came back with their random MAC. The
-                 // setting alone doesn't prove that: it says "random" before the link reconnects.
+                 // A retry leaves links connected that came back with their random MAC. That takes
+                 // both checks: the setting says "random" before the link reconnects, and the
+                 // record can be older than the last time the real MAC was restored.
                  .arg(retry ? QString() : QStringLiteral("rm -f \"$CITADEL_STATE/mac-up\"\n"),
-                      retry ? QStringLiteral("    grep -qxF -- \"$conn\" \"$CITADEL_STATE/mac-up\" 2>/dev/null && continue\n") : QString());
+                      retry ? QStringLiteral("    grep -qxF -- \"$conn\" \"$CITADEL_STATE/mac-up\" 2>/dev/null"
+                                        " && [ \"$(nmcli -g \"$prop\" connection show \"$conn\" 2>/dev/null)\" = random ] && continue\n") : QString());
     } else {
-        L << sh(R"BASH(if [ -r "$CITADEL_STATE/mac" ]; then
+        L << sh(R"BASH(rm -f "$CITADEL_STATE/mac-up"
+if [ -r "$CITADEL_STATE/mac" ]; then
     while IFS=$'\t' read -r conn prop prev; do
         case "$prop" in 802-*) ;; *) prev=$prop; prop=802-11-wireless.cloned-mac-address ;; esac  # pre-Ethernet state files
         nmcli connection modify "$conn" "$prop" "$prev" 2>/dev/null || { citadel_warn "could not restore MAC setting of '$conn'"; continue; }

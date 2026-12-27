@@ -826,14 +826,17 @@ private slots:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        auto macStep = [&](bool retry, bool upWorks) {
+        auto macStep = [&](bool retry, bool upWorks, bool stealth = true) {
             ApplyRequest r = request();
-            r.tweaks.stealthMode = true;
+            r.tweaks.stealthMode = stealth;
             r.retry = retry;
             const QString s = buildApplyScript(r);
-            const int from = s.indexOf(QLatin1String("echo \"STEALTH_MODE ACTIVE"));
-            const int to = s.indexOf(QLatin1String("echo \"Network: Transparent Tor"));
-            if (from < 0 || to < from)
+            const int to = s.indexOf(stealth ? QLatin1String("echo \"Network: Transparent Tor")
+                                             : QLatin1String("echo \"Network: Normal routing"));
+            // Only this step may run here: start at the first line that touches the saved MACs
+            const int from = stealth ? s.indexOf(QLatin1String("echo \"STEALTH_MODE ACTIVE"))
+                                     : s.lastIndexOf(u'\n', s.indexOf(QLatin1String("$CITADEL_STATE/mac"))) + 1;
+            if (from <= 0 || to < from || s.mid(from, to - from).contains(QLatin1String("/sys/class/drm")))
                 return QStringLiteral("MAC step not found");
             const QString stub = QStringLiteral(
                 "T=%1; UP=%2; CITADEL_STATE=$T; CITADEL_FAILURES=0; ups=0\n"
@@ -844,7 +847,7 @@ private slots:
                 "    *'device status') echo citadeltest0:ethernet ;;\n"
                 "    *'device show citadeltest0') echo 'Wired 1' ;;\n"
                 "    *'connection show Wired 1') cat \"$T/setting\" 2>/dev/null ;;\n"
-                "    'connection modify Wired 1 '*) echo random > \"$T/setting\" ;;\n"
+                "    'connection modify Wired 1 '*) echo \"$5\" > \"$T/setting\" ;;\n"
                 "    'connection up Wired 1') ups=$((ups + 1)); [ \"$UP\" = 1 ] ;;\n"
                 "    esac\n"
                 "}\n").arg(shellQuote(dir.path())).arg(upWorks ? 1 : 0);
@@ -862,6 +865,19 @@ private slots:
         QCOMPARE(macStep(true, true), QStringLiteral("ups=0 failures=0"));
         // Choosing the mode again is not a retry, and a failure there counts again
         QCOMPARE(macStep(false, false), QStringLiteral("ups=1 failures=1"));
+        QCOMPARE(macStep(true, true), QStringLiteral("ups=1 failures=0"));
+
+        // Leaving Red Team brings the real MAC back, so the record of random ones goes too
+        const QString marker = dir.filePath(QStringLiteral("mac-up"));
+        QVERIFY(QFile::exists(marker));
+        QCOMPARE(macStep(false, true, false), QStringLiteral("ups=1 failures=0"));
+        QVERIFY(!QFile::exists(marker));
+
+        // A record that outlived its random MAC must not make a retry skip the link
+        QFile stale(marker);
+        QVERIFY(stale.open(QIODevice::WriteOnly));
+        stale.write("Wired 1\n");
+        stale.close();
         QCOMPARE(macStep(true, true), QStringLiteral("ups=1 failures=0"));
     }
 };
