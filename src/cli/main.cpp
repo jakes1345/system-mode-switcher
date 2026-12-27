@@ -2,6 +2,7 @@
 #include "core/config.h"
 #include "core/hubclient.h"
 #include "core/livestate.h"
+#include "core/modestatus.h"
 #include "core/protocol.h"
 
 #include <QCoreApplication>
@@ -10,6 +11,7 @@
 #include <QLocalSocket>
 #include <QThread>
 #include <cstdio>
+#include <unistd.h>
 
 using namespace citadel;
 
@@ -21,12 +23,32 @@ void err(const QString& s) { std::fputs(qPrintable(s + u'\n'), stderr); }
 int usage()
 {
     out(QStringLiteral("usage: obsidian-citadel-cli {status|set <profile>|verify|describe <profile>|monitor}\n\n"
-                       "  status          active profile and service state\n"
+                       "  status          active profile, whether it applied, and service state\n"
                        "  set <profile>   switch profile (e.g. Gaming, Programming)\n"
                        "  verify          read the kernel directly and check it against the active profile\n"
                        "  describe <p>    what a profile turns on, turns off and leaves alone\n"
                        "  monitor         live telemetry (Ctrl+C to stop)"));
     return 2;
+}
+
+// The hub's mode in words; the local config knows about stealth when an older hub doesn't say
+ModeStatus modeOf(const proto::SystemState& s, const Config& config)
+{
+    const ProfileConfig* p = config.profiles.find(s.profileName());
+    return describeMode(s, p && p->tweaks.stealthMode);
+}
+
+// "Gaming", or that no mode is in place and why. Red on a terminal when it matters.
+QString modeLine(const proto::SystemState& s, const ModeStatus& m)
+{
+    if (m.level == ModeStatus::Level::Ok)
+        return s.profileName();
+    if (m.level == ModeStatus::Level::None)
+        return QStringLiteral("(none)");
+    const bool red = (m.exposed || m.level == ModeStatus::Level::Failed) && isatty(STDOUT_FILENO);
+    return QStringLiteral("%1 — %2%3%4\n  %5")
+        .arg(m.level == ModeStatus::Level::Unknown ? QStringLiteral("unknown") : QStringLiteral("none"),
+             red ? QStringLiteral("\033[1;31m") : QString(), m.headline, red ? QStringLiteral("\033[0m") : QString(), m.detail);
 }
 
 int status()
@@ -38,7 +60,7 @@ int status()
         return 1;
     }
     const proto::SystemState s = proto::SystemState::fromJson(result);
-    out(QStringLiteral("Active Profile: %1").arg(s.activeProfile.isEmpty() ? QStringLiteral("(none)") : s.activeProfile));
+    out(QStringLiteral("Active Profile: ") + modeLine(s, modeOf(s, loadConfig())));
     out(QStringLiteral("Uptime: %1 seconds").arg(s.uptimeSeconds, 0, 'f', 1));
     out(QStringLiteral("Active Services:"));
     for (const auto& [svc, up] : s.activeServices.items())
@@ -66,11 +88,12 @@ int verify()
 {
     QJsonObject result;
     QString error;
-    QString active;
+    proto::SystemState state;
     if (hubRequestSync(QStringLiteral("get_state"), {}, 15000, &result, &error))
-        active = proto::SystemState::fromJson(result).activeProfile;
+        state = proto::SystemState::fromJson(result);
     const Config config = loadConfig();
-    const ProfileConfig* prof = active.isEmpty() ? nullptr : config.profiles.find(active);
+    const ProfileConfig* prof = config.profiles.find(state.profileName());
+    const ModeStatus mode = modeOf(state, config);
     out(QStringLiteral("Profile: %1   (values read from /sys and /proc, not from Citadel)\n")
             .arg(prof ? prof->name : QStringLiteral("(none — showing live values only)")));
     KernelProbe probe;
@@ -91,7 +114,11 @@ int verify()
                      k.target.isEmpty() || k.status == Knob::Status::Match ? QString() : QStringLiteral("   (want %1)").arg(k.target)));
     }
     out(bad ? QStringLiteral("\n%1 setting(s) not as the profile wants.").arg(bad) : QStringLiteral("\nAll checked settings match."));
-    return bad ? 1 : 0;
+    // Matching knobs don't make up for a failed step: these checks don't cover Tor routing
+    const bool notInPlace = mode.level != ModeStatus::Level::Ok && mode.level != ModeStatus::Level::None;
+    if (notInPlace)
+        out(QStringLiteral("\nActive Profile: ") + modeLine(state, mode));
+    return bad || notInPlace ? 1 : 0;
 }
 
 int describe(const QString& name)

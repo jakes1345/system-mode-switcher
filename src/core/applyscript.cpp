@@ -193,7 +193,7 @@ done)BASH");
 // Kernel/hardware tuning of a full apply. Values are interpolated into a root
 // script, so the hub sanitizes them first (governor/THP from fixed sets, ints).
 // Every change saves what the user had so the leave branch can put it back.
-void appendTuning(QStringList& L, const TweakConfig& t)
+void appendTuning(QStringList& L, const TweakConfig& t, bool retry)
 {
     // CPU frequency governor and energy/performance preference
     if (!t.cpuGovernor.isEmpty())
@@ -430,8 +430,8 @@ done)BASH");
          /sys/kernel/mm/lru_gen/enabled /sys/kernel/mm/ksm/run; do citadel_restore "$f"; done
 for d in /sys/class/nvme/nvme[0-9]*/device/power; do citadel_restore "$d/pm_qos_latency_tolerance_us"; done)BASH");
 
-    // Red Team: drop the page cache and cycle swap
-    if (t.clearRamOnExit)
+    // Red Team: drop the page cache and cycle swap (once, not on every retry)
+    if (t.clearRamOnExit && !retry)
         L << sh(R"BASH(echo "SHADOW PROTOCOL: Wiping PageCache and Swap Space to eliminate forensics..."
 sync && echo 3 > /proc/sys/vm/drop_caches || citadel_warn "drop_caches failed"
 { swapoff -a && swapon -a; } || citadel_warn "swap cycle failed (not enough free RAM?)")BASH");
@@ -551,7 +551,7 @@ while IFS=: read -r dev type; do
     case "$type" in wifi) prop=802-11-wireless.cloned-mac-address ;; ethernet) prop=802-3-ethernet.cloned-mac-address ;; *) continue ;; esac
     conn=$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)
     [ -n "$conn" ] || continue
-    if ! grep -qF "$conn"$'\t' "$CITADEL_STATE/mac" 2>/dev/null; then
+%1    if ! grep -qF "$conn"$'\t' "$CITADEL_STATE/mac" 2>/dev/null; then
         printf '%s\t%s\t%s\n' "$conn" "$prop" "$(nmcli -g "$prop" connection show "$conn" 2>/dev/null)" >> "$CITADEL_STATE/mac"
     fi
     nmcli connection modify "$conn" "$prop" random || { citadel_warn "MAC randomisation failed on $dev"; continue; }
@@ -570,7 +570,10 @@ else
 fi
 iptables -C INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset || citadel_warn "SSH reject rule"
 if ! rfkill list bluetooth 2>/dev/null | grep -q 'Soft blocked: yes'; then touch "$CITADEL_STATE/bt-blocked"; fi
-rfkill block bluetooth 2>/dev/null || true)BASH");
+rfkill block bluetooth 2>/dev/null || true)BASH")
+                 // A retry must not drop links that already got their random MAC
+                 .arg(retry ? QStringLiteral("    [ \"$(nmcli -g \"$prop\" connection show \"$conn\" 2>/dev/null)\" = random ] && continue\n")
+                            : QString());
     } else {
         L << sh(R"BASH(if [ -r "$CITADEL_STATE/mac" ]; then
     while IFS=$'\t' read -r conn prop prev; do
@@ -693,7 +696,7 @@ QString buildApplyScript(const ApplyRequest& req)
 
     if (req.fullApply) {
         L << QStringLiteral("echo 'CITADEL ORCHESTRATION STARTING...'");
-        appendTuning(L, req.tweaks);
+        appendTuning(L, req.tweaks, req.retry);
         // Lift runtime masks left by earlier profiles on units this one doesn't stop
         if (!req.servicesToUnmask.isEmpty()) {
             QStringList units;
@@ -764,6 +767,24 @@ QString buildApplyScript(const ApplyRequest& req)
       << QStringLiteral("    echo \"RECONCILE_FAILED: $CITADEL_FAILURES step(s) failed\"") << QStringLiteral("    exit 1")
       << QStringLiteral("fi") << QStringLiteral("echo \"RECONCILE_SUCCESS\"");
     return L.join(u'\n');
+}
+
+QStringList failedSteps(const ApplyResult& r)
+{
+    if (r.ok)
+        return {};
+    QStringList steps;
+    QString last;
+    for (const QString& line : r.output.split(u'\n', Qt::SkipEmptyParts)) {
+        if (line.startsWith(QLatin1String("FAILED: ")))
+            steps << line.mid(8);
+        else
+            last = line.left(200);
+    }
+    // Timed out, not authorised, no bash...: the script never got to name a step
+    if (steps.isEmpty())
+        steps << (last.isEmpty() ? QStringLiteral("the apply script did not run") : last);
+    return steps;
 }
 
 ApplyResult runApplyScript(const QString& script, int timeoutMs)

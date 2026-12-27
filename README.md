@@ -26,7 +26,7 @@ It is built for, and used daily on, my own workstation. The default service list
 
 Everything is C++17 and Qt 6: three small binaries in `/opt/obsidian-citadel/bin`.
 
-- **Hub** (`citadel-hub`, [`src/hub/`](src/hub/)): a root daemon run by systemd ([`citadel-hub.service`](internal/systemd/citadel-hub.service)). It listens on the unix socket `/run/citadel/hub.sock` and speaks newline-delimited JSON: `set_profile`, `get_state` and `stream_telemetry` ([`protocol.h`](src/core/protocol.h)). `set_profile` returns once the change has run, with its real result. Telemetry comes straight from `/proc` and sysfs, and is only sampled while a client is watching.
+- **Hub** (`citadel-hub`, [`src/hub/`](src/hub/)): a root daemon run by systemd ([`citadel-hub.service`](internal/systemd/citadel-hub.service)). It listens on the unix socket `/run/citadel/hub.sock` and speaks newline-delimited JSON: `set_profile`, `get_state` and `stream_telemetry` ([`protocol.h`](src/core/protocol.h)). `set_profile` returns once the change has run, with its real result. `get_state` names an active profile only if its last apply succeeded, and otherwise says that it is still being applied or which steps failed; the dashboard, the tray and the CLI show that instead of the mode. Telemetry comes straight from `/proc` and sysfs, and is only sampled while a client is watching.
 - **Reconciler** ([`reconciler.cpp`](src/hub/reconciler.cpp)): applies a profile in full once, when you switch to it. After that it checks services and processes every 10 seconds and corrects only what has drifted, so a service you stop by hand comes back. Anything still drifting after 3 corrections is logged and left alone until the profile is applied again. Each check is one D-Bus call to systemd for all units and one scan of `/proc`, with no `systemctl` processes started per service.
 - **Dashboard** (`obsidian-citadel`, [`src/gui/`](src/gui/)): an unprivileged Qt Widgets app. It edits profiles and toggles services and processes; Apply sends the switches exactly as they are set. It also shows live CPU, GPU, RAM and network usage streamed from the hub, and stops streaming while the window is hidden or minimized.
 - **Tray icon**: built into the dashboard. `obsidian-citadel --tray` starts with just the tray icon. Its menu switches profiles directly through the hub, and closing the dashboard returns to the tray.
@@ -99,13 +99,14 @@ To try a build next to an installed hub, point both at a scratch socket (unix so
 ## Command line
 
 ```bash
-obsidian-citadel-cli status           # active profile and system state
+obsidian-citadel-cli status           # active profile, whether it really applied, and system state
 obsidian-citadel-cli set Gaming       # switch profile
 obsidian-citadel-cli monitor          # live telemetry
 ```
 
 ## Security
 
+- **Red Team only counts as on when every step worked.** If Tor wasn't ready, the dashboard, the tray and `obsidian-citadel-cli status` say `ASSUME NO TOR`. When the hub restores Red Team after a reboot and that fails, it tries again after 5 s, then less and less often (at most every 5 minutes), until it works or you switch mode. Until then traffic goes out directly: Citadel does not block it.
 - **The hub listens only on a unix socket**, `/run/citadel/hub.sock`, owned by the user named in `CITADEL_USER` with mode `0600`, and also checks each connecting process's uid (`SO_PEERCRED`). There is no TCP port: other machines and other local users can't reach it. Requests over 1 MiB are dropped.
 - **Commands come only from root-owned config.** The services and processes a profile may manage, including every `start_cmd` and `stop_cmd`, come from `/etc/obsidian-citadel/citadel.toml` (same TOML format, `[[service]]` and `[[process]]` tables) or the built-in defaults. That file and its directories must be owned by root and not group- or world-writable, or the hub refuses it. Your `~/obsidian-citadel.toml` and the dashboard only supply profile values: on/off for known services and processes, and checked tweak values.
 - **The hub runs root-owned code.** It is a compiled binary in `/opt/obsidian-citadel/bin`, owned by root and not writable by your user. It reads your config file but parses it as untrusted data, with nesting depth and value ranges bounded.

@@ -8,6 +8,7 @@
 #include "server.h"
 
 #include <QDirIterator>
+#include <QEventLoop>
 #include <QFile>
 #include <QLocalSocket>
 #include <QProcess>
@@ -16,6 +17,7 @@
 #include <QThread>
 #include <QXmlStreamReader>
 #include <QtTest>
+#include <atomic>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -35,6 +37,65 @@ bool writeFile(const QString& path, const QByteArray& data)
 }
 
 Config defaultsConfig() { return loadConfig(QStringLiteral("/nonexistent.toml")); }
+
+// A hub on its own socket that was left in `lastProfile` before a "reboot". Its
+// runner only counts: the first `failuresLeft` applies fail, nothing is executed.
+struct TestHubInstance {
+    static constexpr int kRetryMs = 100;
+
+    QTemporaryDir run{QStringLiteral("/tmp/citadel-test-XXXXXX")};
+    std::atomic<int> runs{0};
+    std::atomic<int> failuresLeft{0};
+    QThread thread;
+    Reconciler* rec = new Reconciler(Config{});
+    HubServer server;
+
+    TestHubInstance(const QString& lastProfile, const QString& userCfg)
+        : server(userCfg, QStringLiteral("/nonexistent/citadel.toml"), rec)
+    {
+        const QString sock = run.filePath(QStringLiteral("hub.sock"));
+        qputenv("CITADEL_HUB_SOCKET", sock.toUtf8());
+        qputenv("CITADEL_STATE_DIR", run.path().toUtf8());
+        writeFile(run.filePath(QStringLiteral("last-profile.json")), "{\"profile_name\":\"" + lastProfile.toUtf8() + "\"}");
+        rec->adoptConfig(server.config());
+        rec->setRetryDelaysForTest(kRetryMs, kRetryMs);
+        rec->setPlanner([](const ProfileConfig&, const Config&) { return DriftPlan(); });
+        rec->setRunner([this](const QString&) {
+            ++runs;
+            if (failuresLeft <= 0)
+                return ApplyResult{true, QStringLiteral("RECONCILE_SUCCESS")};
+            --failuresLeft;
+            return ApplyResult{false, QStringLiteral("FAILED: Tor is not listening")};
+        });
+        rec->moveToThread(&thread);
+        QObject::connect(&thread, &QThread::finished, rec, &QObject::deleteLater);
+        thread.start();
+        QString err;
+        if (!server.listen(sock, std::nullopt, &err))
+            qWarning() << err;
+    }
+    ~TestHubInstance()
+    {
+        thread.quit();
+        thread.wait();
+        qunsetenv("CITADEL_HUB_SOCKET");
+        qunsetenv("CITADEL_STATE_DIR");
+    }
+
+    // What a client sees over the socket
+    proto::SystemState getState()
+    {
+        proto::SystemState state;
+        QEventLoop loop;
+        hubRequest(&loop, QStringLiteral("get_state"), {{QStringLiteral("include_services"), false}}, 5000,
+                   [&](bool, const QJsonObject& r, const QString&) {
+                       state = proto::SystemState::fromJson(r);
+                       loop.quit();
+                   });
+        loop.exec();
+        return state;
+    }
+};
 
 }  // namespace
 
@@ -406,6 +467,146 @@ private slots:
             QVERIFY(f.open(QIODevice::ReadOnly));
             QVERIFY2(!f.readAll().contains("50051"), qPrintable(f.fileName()));
         }
+    }
+
+    // ── Apply status and restore retries ────────────────────────────────────
+
+    void failedApplyIsNeverReportedAsActive()
+    {
+        const Config config = defaultsConfig();
+        Reconciler rec(config);
+        rec.setPlanner([](const ProfileConfig&, const Config&) { return DriftPlan(); });
+        QVERIFY(rec.status().state == proto::ApplyStatus::State::Idle);
+
+        proto::ApplyStatus during;
+        ApplyResult result{false, QStringLiteral("RECONCILE_FAILED: 1 step(s) failed\nFAILED: Tor TCP redirect")};
+        rec.setRunner([&](const QString&) {
+            during = rec.status();
+            return result;
+        });
+        rec.setProfile(*config.profiles.find(QStringLiteral("Red Team")), config);
+        QVERIFY(during.state == proto::ApplyStatus::State::Applying);
+        QCOMPARE(during.profile, QStringLiteral("Red Team"));
+        QVERIFY(rec.status().state == proto::ApplyStatus::State::Failed);
+        QVERIFY(rec.status().stealth);
+        QVERIFY(!rec.status().retrying);  // only a restore retries by itself
+        QCOMPARE(rec.status().failedSteps, QStringList{QStringLiteral("Tor TCP redirect")});
+
+        // Correcting drift afterwards is not a successful apply
+        result = {true, QStringLiteral("RECONCILE_SUCCESS")};
+        rec.setPlanner([](const ProfileConfig&, const Config&) {
+            DriftPlan p;
+            p.servicesToStart << QStringLiteral("fail2ban.service");
+            return p;
+        });
+        rec.reconcile();
+        QVERIFY(rec.status().state == proto::ApplyStatus::State::Failed);
+
+        rec.setProfile(*config.profiles.find(QStringLiteral("Gaming")), config);
+        QVERIFY(rec.status().state == proto::ApplyStatus::State::Ok);
+        QCOMPARE(rec.status().profile, QStringLiteral("Gaming"));
+        QVERIFY(!rec.status().stealth);
+        QVERIFY(rec.status().failedSteps.isEmpty());
+    }
+
+    void retryDelayIsBounded()
+    {
+        QCOMPARE(Reconciler::nextRetryDelay(0), Reconciler::kRetryMinMs);
+        int d = 0, steps = 0;
+        for (; d < Reconciler::kRetryMaxMs && steps < 100; ++steps) {
+            const int next = Reconciler::nextRetryDelay(d);
+            QVERIFY(next > d);
+            d = next;
+        }
+        QVERIFY(steps < 20);
+        QCOMPARE(d, Reconciler::kRetryMaxMs);
+        QCOMPARE(Reconciler::nextRetryDelay(d), Reconciler::kRetryMaxMs);
+    }
+
+    void failedStealthRestoreRetriesUntilItSucceeds()
+    {
+        TestHubInstance hub(QStringLiteral("Red Team"), m_tmp.filePath(QStringLiteral("none.toml")));
+        hub.failuresLeft = 2;
+        hub.server.restoreLastProfile();
+
+        proto::SystemState state;
+        QTRY_VERIFY_WITH_TIMEOUT((state = hub.getState()).apply.state == proto::ApplyStatus::State::Failed, 10000);
+        QVERIFY(state.activeProfile.isEmpty());
+        QCOMPARE(state.apply.profile, QStringLiteral("Red Team"));
+        QVERIFY(state.apply.stealth);
+        QVERIFY(state.apply.retrying);
+        QCOMPARE(state.apply.failedSteps, QStringList{QStringLiteral("Tor is not listening")});
+
+        QTRY_VERIFY_WITH_TIMEOUT((state = hub.getState()).apply.state == proto::ApplyStatus::State::Ok, 10000);
+        QCOMPARE(state.activeProfile, QStringLiteral("Red Team"));
+        QVERIFY(!state.apply.retrying);
+        QVERIFY(state.apply.failedSteps.isEmpty());
+        QCOMPARE(hub.runs.load(), 3);
+        QTest::qWait(TestHubInstance::kRetryMs * 3);
+        QCOMPARE(hub.runs.load(), 3);  // and then it stops
+    }
+
+    void switchingModeEndsTheRetries()
+    {
+        TestHubInstance hub(QStringLiteral("Red Team"), m_tmp.filePath(QStringLiteral("none.toml")));
+        hub.failuresLeft = 1000;
+        hub.server.restoreLastProfile();
+        QTRY_VERIFY_WITH_TIMEOUT(hub.runs.load() >= 2, 10000);
+
+        bool done = false;
+        hubRequest(this, QStringLiteral("set_profile"), {{QStringLiteral("profile_name"), QStringLiteral("Gaming")}}, 10000,
+                   [&](bool, const QJsonObject&, const QString&) { done = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+        const int runs = hub.runs.load();
+        QTest::qWait(TestHubInstance::kRetryMs * 3);
+        QCOMPARE(hub.runs.load(), runs);
+        const proto::SystemState state = hub.getState();
+        QCOMPARE(state.apply.profile, QStringLiteral("Gaming"));  // Gaming failed too, and isn't stealth: no retry
+        QVERIFY(state.apply.state == proto::ApplyStatus::State::Failed);
+        QVERIFY(!state.apply.retrying);
+    }
+
+    void reapplyingTheSameModeKeepsTheRetries()
+    {
+        TestHubInstance hub(QStringLiteral("Red Team"), m_tmp.filePath(QStringLiteral("none.toml")));
+        hub.failuresLeft = 1000;
+        hub.server.restoreLastProfile();
+        QTRY_VERIFY_WITH_TIMEOUT(hub.runs.load() >= 1, 10000);
+        bool done = false;
+        hubRequest(this, QStringLiteral("set_profile"), {{QStringLiteral("profile_name"), QStringLiteral("Red Team")}}, 10000,
+                   [&](bool, const QJsonObject&, const QString&) { done = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+        hub.failuresLeft = 0;
+        QTRY_VERIFY_WITH_TIMEOUT(hub.getState().apply.state == proto::ApplyStatus::State::Ok, 10000);
+    }
+
+    void failedRestoreOfOtherModesIsNotRetried()
+    {
+        TestHubInstance hub(QStringLiteral("Gaming"), m_tmp.filePath(QStringLiteral("none.toml")));
+        hub.failuresLeft = 1000;
+        hub.server.restoreLastProfile();
+        QTRY_VERIFY_WITH_TIMEOUT(hub.getState().apply.state == proto::ApplyStatus::State::Failed, 10000);
+        QTest::qWait(TestHubInstance::kRetryMs * 3);
+        QCOMPARE(hub.runs.load(), 1);
+        QVERIFY(!hub.getState().apply.retrying);
+    }
+
+    void unitStartsAfterNetworkAndTorWithoutRequiringThem()
+    {
+        QFile f(kSrc + QStringLiteral("/internal/systemd/citadel-hub.service"));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QStringList after;
+        for (const QString& line : QString::fromUtf8(f.readAll()).split(u'\n')) {
+            if (line.startsWith(QLatin1String("After=")))
+                after += line.mid(6).split(u' ', Qt::SkipEmptyParts);
+            for (const char* hard : {"Requires=", "Requisite=", "BindsTo=", "PartOf="})
+                QVERIFY2(!line.startsWith(QLatin1String(hard)), qPrintable(line));
+            // Wanting Tor would start it in every mode
+            if (line.startsWith(QLatin1String("Wants=")))
+                QVERIFY2(!line.contains(QLatin1String("tor")), qPrintable(line));
+        }
+        for (const char* unit : {"network-online.target", "NetworkManager.service", "tor.service", "tor@default.service"})
+            QVERIFY2(after.contains(QLatin1String(unit)), unit);
     }
 
     // ── Privilege boundary and deployment ───────────────────────────────────

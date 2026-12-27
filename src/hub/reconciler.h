@@ -12,6 +12,7 @@
 
 #include "core/applyscript.h"
 #include "core/config.h"
+#include "core/protocol.h"
 
 #include <QHash>
 #include <QMutex>
@@ -40,6 +41,8 @@ class Reconciler : public QObject {
 public:
     static constexpr int kMaxCorrections = 3;  // per item, then give up until the profile is applied again
     static constexpr int kIntervalMs = 10000;
+    static constexpr int kRetryMinMs = 5000;    // first retry of a failed stealth restore, then doubling
+    static constexpr int kRetryMaxMs = 300000;
 
     using Planner = std::function<DriftPlan(const ProfileConfig&, const Config&)>;
     using Runner = std::function<ApplyResult(const QString& script)>;
@@ -50,12 +53,16 @@ public:
     // Swappable for tests
     void setPlanner(Planner p) { m_planner = std::move(p); }
     void setRunner(Runner r) { m_runner = std::move(r); }
+    void setRetryDelaysForTest(int minMs, int maxMs) { m_retryMinMs = minMs; m_retryMaxMs = maxMs; }
 
     // Compare desired vs actual state (blocking)
     static DriftPlan plan(const ProfileConfig& profile, const Config& config);
 
     // Apply in full, once, and start enforcing it (blocking). Also adopts `config`.
-    ApplyResult setProfile(const ProfileConfig& profile, const Config& config);
+    // With `retryStealth`, a stealth profile that fails is tried again until it
+    // succeeds or another profile is set.
+    ApplyResult setProfile(const ProfileConfig& profile, const Config& config, bool retryStealth = false);
+    static int nextRetryDelay(int currentMs, int minMs = kRetryMinMs, int maxMs = kRetryMaxMs);
     // One drift-correction pass (blocking)
     void reconcile();
     // Services/processes for later drift passes (after the hub reloaded its config)
@@ -63,6 +70,7 @@ public:
 
     // Thread-safe
     std::optional<ProfileConfig> desired() const;
+    proto::ApplyStatus status() const;
     QSet<QString> gaveUp() const;
     void setDesiredForTest(const ProfileConfig& p);
 
@@ -70,17 +78,24 @@ public slots:
     void startLoop();  // call on the reconciler's thread
 
 private:
-    QString buildScript(const ProfileConfig& profile, const DriftPlan& plan, bool full) const;
+    enum class Script { Drift, Full, FullRetry };
+    QString buildScript(const ProfileConfig& profile, const DriftPlan& plan, Script kind) const;
+    ApplyResult applyDesired(Script kind);
     void holdCstateLatency(bool hold);
 
+    int m_retryMinMs = kRetryMinMs;
+    int m_retryMaxMs = kRetryMaxMs;
     int m_latencyFd = -1;  // open /dev/cpu_dma_latency: 0us requirement blocks deep C-states while held
 
     Config m_config;
     std::optional<ProfileConfig> m_desired;  // idle until setProfile
     QHash<QString, int> m_corrections;
     QSet<QString> m_gaveUp;
-    mutable QMutex m_mutex;  // guards m_desired / m_gaveUp for readers on other threads
+    proto::ApplyStatus m_status;
+    mutable QMutex m_mutex;  // guards m_desired / m_gaveUp / m_status for readers on other threads
     QTimer* m_timer = nullptr;
+    QTimer* m_retryTimer = nullptr;
+    int m_retryDelayMs = 0;
     Planner m_planner;
     Runner m_runner;
 };

@@ -40,6 +40,7 @@ Reconciler::Reconciler(const Config& config, QObject* parent)
           return runApplyScript(s);
       })
 {
+    m_status.state = proto::ApplyStatus::State::Idle;
 }
 
 DriftPlan Reconciler::plan(const ProfileConfig& profile, const Config& config)
@@ -74,7 +75,7 @@ DriftPlan Reconciler::plan(const ProfileConfig& profile, const Config& config)
     return plan;
 }
 
-QString Reconciler::buildScript(const ProfileConfig& profile, const DriftPlan& plan, bool full) const
+QString Reconciler::buildScript(const ProfileConfig& profile, const DriftPlan& plan, Script kind) const
 {
     ApplyRequest req = applyRequestForThisHost();
     req.servicesToStart = plan.servicesToStart;
@@ -82,8 +83,9 @@ QString Reconciler::buildScript(const ProfileConfig& profile, const DriftPlan& p
     req.processesToStart = plan.processesToStart;
     req.processesToKill = plan.processesToKill;
     req.tweaks = profile.tweaks;
-    req.fullApply = full;
-    if (full) {
+    req.fullApply = kind != Script::Drift;
+    req.retry = kind == Script::FullRetry;
+    if (req.fullApply) {
         QSet<QString> stopped(plan.servicesToStop.begin(), plan.servicesToStop.end());
         for (const auto& [name, on] : profile.services.items())
             if (!on)
@@ -124,19 +126,40 @@ void Reconciler::holdCstateLatency(bool hold)
     log::info(QStringLiteral("Reconciler"), QStringLiteral("cpu_dma_latency=0 held: deep C-states blocked"));
 }
 
-ApplyResult Reconciler::setProfile(const ProfileConfig& profile, const Config& config)
+int Reconciler::nextRetryDelay(int currentMs, int minMs, int maxMs)
+{
+    return currentMs <= 0 ? minMs : qMin(currentMs * 2, maxMs);
+}
+
+ApplyResult Reconciler::setProfile(const ProfileConfig& profile, const Config& config, bool retryStealth)
 {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (m_retryTimer)
+        m_retryTimer->stop();
+    m_retryDelayMs = 0;
     {
         QMutexLocker lock(&m_mutex);
         m_config = config;
         m_desired = profile;
         m_gaveUp.clear();
+        const bool stealth = profile.tweaks.stealthMode;
+        // Asking for the same mode again doesn't call off the retries of its restore
+        const bool pending = m_status.retrying && m_status.profile == profile.name;
+        m_status = {proto::ApplyStatus::State::Applying, profile.name, stealth, stealth && (retryStealth || pending), {}};
     }
     m_corrections.clear();
+    return applyDesired(Script::Full);
+}
 
+ApplyResult Reconciler::applyDesired(Script kind)
+{
+    const ProfileConfig profile = *desired();
+    {
+        QMutexLocker lock(&m_mutex);
+        m_status.state = proto::ApplyStatus::State::Applying;
+    }
     const DriftPlan p = m_planner(profile, m_config);
-    const QString script = buildScript(profile, p, true);
+    const QString script = buildScript(profile, p, kind);
     log::info(QStringLiteral("Reconciler"), QStringLiteral("Applying profile '%1' (%2 service/process changes)")
                                                 .arg(profile.name)
                                                 .arg(p.keys().size()));
@@ -147,6 +170,24 @@ ApplyResult Reconciler::setProfile(const ProfileConfig& profile, const Config& c
     else
         log::error(QStringLiteral("Reconciler"),
                    QStringLiteral("Profile '%1' apply failed (services/processes still enforced): %2").arg(profile.name, r.output));
+    const proto::ApplyStatus now = [&] {
+        QMutexLocker lock(&m_mutex);
+        m_status.state = r.ok ? proto::ApplyStatus::State::Ok : proto::ApplyStatus::State::Failed;
+        m_status.retrying = m_status.retrying && !r.ok;
+        m_status.failedSteps = failedSteps(r);
+        return m_status;
+    }();
+    if (now.retrying) {
+        if (!m_retryTimer) {
+            m_retryTimer = new QTimer(this);
+            m_retryTimer->setSingleShot(true);
+            connect(m_retryTimer, &QTimer::timeout, this, [this] { applyDesired(Script::FullRetry); });
+        }
+        m_retryDelayMs = nextRetryDelay(m_retryDelayMs, m_retryMinMs, m_retryMaxMs);
+        m_retryTimer->start(m_retryDelayMs);
+        log::warn(QStringLiteral("Reconciler"),
+                  QStringLiteral("'%1' is NOT in place; trying again in %2 s").arg(profile.name).arg(m_retryDelayMs / 1000));
+    }
     if (m_timer)
         m_timer->start();  // next drift pass a full interval after the apply
     return r;
@@ -197,7 +238,7 @@ void Reconciler::reconcile()
     for (const QString& key : keys)
         log::warn(QStringLiteral("Reconciler"),
                   QStringLiteral("DRIFT: %1 (correction %2/%3)").arg(key).arg(m_corrections.value(key)).arg(kMaxCorrections));
-    ApplyResult r = m_runner(buildScript(*profile, p, false));
+    ApplyResult r = m_runner(buildScript(*profile, p, Script::Drift));
     if (r.ok)
         log::info(QStringLiteral("Reconciler"), QStringLiteral("Drift corrected."));
     else
@@ -208,6 +249,12 @@ std::optional<ProfileConfig> Reconciler::desired() const
 {
     QMutexLocker lock(&m_mutex);
     return m_desired;
+}
+
+proto::ApplyStatus Reconciler::status() const
+{
+    QMutexLocker lock(&m_mutex);
+    return m_status;
 }
 
 QSet<QString> Reconciler::gaveUp() const

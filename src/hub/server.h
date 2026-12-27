@@ -35,7 +35,8 @@ public:
 
     const Config& config() const { return m_config; }
     void reloadConfigIfChanged();
-    // Re-apply the last profile a client asked for (kept across reboots)
+    // Re-apply the last profile a client asked for (kept across reboots); a
+    // stealth profile that fails is retried until it works (see Reconciler)
     void restoreLastProfile();
 
     // Who may talk to the hub: $CITADEL_USER, else the owner of the directory
@@ -58,7 +59,7 @@ private:
     void handle(QLocalSocket* sock, const QJsonObject& req);
     void handleSetProfile(QLocalSocket* sock, int id, const QJsonObject& params);
     // Resolve and apply a set_profile request; `done` runs on this thread
-    void applyProfile(const QJsonObject& params, std::function<void(const proto::ProfileResponse&)> done);
+    void applyProfile(const QJsonObject& params, bool retryStealth, std::function<void(const proto::ProfileResponse&)> done);
     void handleGetState(QLocalSocket* sock, int id, const QJsonObject& params);
     void handleStream(QLocalSocket* sock, int id, const QJsonObject& params);
     void onSampleTick();

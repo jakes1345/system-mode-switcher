@@ -2,6 +2,7 @@
 #include "core/applyscript.h"
 #include "core/config.h"
 #include "core/livestate.h"
+#include "core/modestatus.h"
 #include "core/probes.h"
 #include "core/protocol.h"
 #include "core/shell.h"
@@ -9,6 +10,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QJsonDocument>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QTemporaryDir>
@@ -669,6 +671,156 @@ private slots:
         QVERIFY(balanced.contains(QStringLiteral("Leaves alone: ")));
         QVERIFY(!balanced.contains(QStringLiteral("Starts: ")));
         QVERIFY(!balanced.contains(QStringLiteral("Stops: ")));
+    }
+
+    // ── Apply status ────────────────────────────────────────────────────────
+
+    void failedApplySurvivesTheWire()
+    {
+        proto::SystemState s;
+        s.apply.state = proto::ApplyStatus::State::Failed;
+        s.apply.profile = QStringLiteral("Red Team");
+        s.apply.stealth = true;
+        s.apply.retrying = true;
+        s.apply.failedSteps << QStringLiteral("Tor TCP redirect") << QStringLiteral("start snort.service");
+        const QJsonObject json = QJsonDocument::fromJson(QJsonDocument(s.toJson()).toJson()).object();
+        // A dashboard from before this field reads only active_profile: it must not see a failed mode there
+        QVERIFY(json.value(QStringLiteral("active_profile")).toString().isEmpty());
+        const proto::SystemState r = proto::SystemState::fromJson(json);
+        QVERIFY(r.apply.state == proto::ApplyStatus::State::Failed);
+        QCOMPARE(r.apply.profile, QStringLiteral("Red Team"));
+        QVERIFY(r.apply.stealth);
+        QVERIFY(r.apply.retrying);
+        QCOMPARE(r.apply.failedSteps, s.apply.failedSteps);
+    }
+
+    void hubWithoutApplyStatusIsNotSuccess_data()
+    {
+        QTest::addColumn<QByteArray>("reply");
+        QTest::newRow("older hub") << QByteArray(R"({"active_profile":"Red Team","uptime_seconds":5})");
+        QTest::newRow("null") << QByteArray(R"({"active_profile":"Red Team","apply":null})");
+        QTest::newRow("no state") << QByteArray(R"({"active_profile":"Red Team","apply":{"profile":"Red Team"}})");
+        QTest::newRow("state of a newer hub") << QByteArray(R"({"active_profile":"Red Team","apply":{"state":"partial"}})");
+        QTest::newRow("wrong type") << QByteArray(R"({"active_profile":"Red Team","apply":{"state":true}})");
+    }
+
+    void hubWithoutApplyStatusIsNotSuccess()
+    {
+        QFETCH(QByteArray, reply);
+        const proto::SystemState s = proto::SystemState::fromJson(QJsonDocument::fromJson(reply).object());
+        QVERIFY(s.apply.state == proto::ApplyStatus::State::Unknown);
+        const ModeStatus m = describeMode(s, true);
+        QVERIFY(m.level == ModeStatus::Level::Unknown);
+        QCOMPARE(m.headline, QStringLiteral("RED TEAM UNCONFIRMED · ASSUME NO TOR"));
+        QVERIFY(m.detail.contains(QLatin1String("does not report")));
+    }
+
+    void onlyASuccessfulApplyReadsAsTheMode()
+    {
+        using State = proto::ApplyStatus::State;
+        proto::SystemState s;
+        s.apply.state = State::Ok;
+        s.apply.profile = s.activeProfile = QStringLiteral("Red Team");
+        s.apply.stealth = true;
+        QCOMPARE(describeMode(s).headline, QStringLiteral("RED TEAM MODE"));
+        QVERIFY(describeMode(s).level == ModeStatus::Level::Ok);
+        QVERIFY(describeMode(s).detail.isEmpty());
+
+        s.activeProfile.clear();
+        s.apply.state = State::Applying;
+        QCOMPARE(describeMode(s).headline, QStringLiteral("APPLYING RED TEAM · ASSUME NO TOR"));
+        QVERIFY(describeMode(s).level == ModeStatus::Level::Busy);
+
+        s.apply.state = State::Failed;
+        s.apply.failedSteps << QStringLiteral("Tor DNS redirect");
+        QCOMPARE(describeMode(s).headline, QStringLiteral("RED TEAM FAILED · ASSUME NO TOR"));
+        QVERIFY(describeMode(s).level == ModeStatus::Level::Failed);
+        QVERIFY(describeMode(s).detail.contains(QLatin1String("Tor DNS redirect")));
+        QVERIFY(describeMode(s).detail.contains(QLatin1String("not through Tor")));
+        QVERIFY(!describeMode(s).detail.contains(QLatin1String("retrying")));
+        s.apply.retrying = true;
+        QVERIFY(describeMode(s).detail.contains(QLatin1String("retrying")));
+
+        // Other modes say so too, without the Tor warning
+        s.apply.profile = QStringLiteral("Gaming");
+        s.apply.stealth = false;
+        QCOMPARE(describeMode(s).headline, QStringLiteral("GAMING FAILED"));
+        QVERIFY(!describeMode(s).detail.contains(QLatin1String("through Tor")));
+
+        s.apply = {};
+        s.apply.state = State::Idle;
+        QCOMPARE(describeMode(s).headline, QStringLiteral("NO MODE APPLIED"));
+        QVERIFY(describeMode(s).level == ModeStatus::Level::None);
+    }
+
+    void exposedMeansStealthThatIsNotKnownToBeInPlace()
+    {
+        using State = proto::ApplyStatus::State;
+        for (State st : {State::Unknown, State::Applying, State::Failed, State::Ok}) {
+            proto::SystemState s;
+            s.apply.state = st;
+            s.apply.profile = QStringLiteral("Red Team");
+            QVERIFY(!describeMode(s).exposed);
+            QCOMPARE(describeMode(s, true).exposed, st != State::Ok);  // known from the client's config
+            s.apply.stealth = true;
+            QCOMPARE(describeMode(s).exposed, st != State::Ok);        // reported by the hub
+        }
+        QVERIFY(!describeMode({}, true).exposed);
+    }
+
+    void failedResponseIsDescribedLikeAFailedMode()
+    {
+        const Config c = loadConfig(QStringLiteral("/nonexistent/path.toml"));
+        proto::ProfileResponse r;
+        r.message = QStringLiteral("Profile 'Red Team' FAILED to apply.");
+        r.output = QStringLiteral("log\nFAILED: Tor DNS redirect");
+        const ModeStatus m = describeFailure(*c.profiles.find(QStringLiteral("Red Team")), r);
+        QVERIFY(m.level == ModeStatus::Level::Failed);
+        QVERIFY(m.exposed);
+        QCOMPARE(m.headline, QStringLiteral("RED TEAM FAILED · ASSUME NO TOR"));
+        QVERIFY(m.detail.contains(QLatin1String("Tor DNS redirect")));
+        // Refused before any script ran: the hub's message is the reason
+        r.output.clear();
+        r.message = QStringLiteral("Unknown profile 'Gaming'");
+        const ModeStatus g = describeFailure(*c.profiles.find(QStringLiteral("Gaming")), r);
+        QVERIFY(!g.exposed);
+        QVERIFY(g.detail.contains(QLatin1String("Unknown profile 'Gaming'")));
+    }
+
+    void failedStepsComeFromTheScriptOutput()
+    {
+        QCOMPARE(failedSteps({false, QStringLiteral("x\nRECONCILE_FAILED: 2 step(s) failed\nFAILED: stop a.service\n"
+                                                    "WARNING: b\nFAILED: Tor TCP redirect")}),
+                 (QStringList{QStringLiteral("stop a.service"), QStringLiteral("Tor TCP redirect")}));
+        // Died before it could name a step: the reason is still not empty
+        QCOMPARE(failedSteps({false, QStringLiteral("some log\nApply timed out after 120s\n")}),
+                 QStringList{QStringLiteral("Apply timed out after 120s")});
+        QCOMPARE(failedSteps({false, QString()}), QStringList{QStringLiteral("the apply script did not run")});
+        QVERIFY(failedSteps({true, QStringLiteral("FAILED: not really")}).isEmpty());
+    }
+
+    void retryDoesNotRepeatDisruptiveSteps()
+    {
+        ApplyRequest r = request();
+        r.tweaks.stealthMode = true;
+        r.tweaks.clearRamOnExit = true;
+        const QString keep = QStringLiteral("= random ] && continue");
+        QVERIFY(buildApplyScript(r).contains(QLatin1String("swapoff")));
+        QVERIFY(!buildApplyScript(r).contains(keep));
+        r.retry = true;
+        const QString s = buildApplyScript(r);
+        QVERIFY(!s.contains(QLatin1String("swapoff")));
+        QVERIFY(!s.contains(QLatin1String("drop_caches")));
+        // Links that already have a random MAC stay up; the Tor redirect is still attempted
+        QVERIFY(s.contains(keep));
+        QVERIFY(s.indexOf(keep) < s.indexOf(QLatin1String("nmcli connection up")));
+        QVERIFY(s.contains(QLatin1String("--to-ports 9040")));
+        QProcess bash;
+        bash.start(QStringLiteral("bash"), {QStringLiteral("-n")});  // parse only, runs nothing
+        bash.write(s.toUtf8());
+        bash.closeWriteChannel();
+        QVERIFY(bash.waitForFinished(10000));
+        QCOMPARE(bash.exitCode(), 0);
     }
 };
 

@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <cmath>
+#include <utility>
 
 namespace citadel::proto {
 
@@ -124,9 +125,50 @@ ProfileResponse ProfileResponse::fromJson(const QJsonObject& o)
     return r;
 }
 
+namespace {
+
+// Unknown has no name: it is what a missing or unrecognised state reads as
+constexpr std::pair<ApplyStatus::State, const char*> kStateNames[] = {
+    {ApplyStatus::State::Idle, "idle"},
+    {ApplyStatus::State::Applying, "applying"},
+    {ApplyStatus::State::Ok, "ok"},
+    {ApplyStatus::State::Failed, "failed"},
+};
+
+}  // namespace
+
+QJsonObject ApplyStatus::toJson() const
+{
+    QJsonObject o{{QStringLiteral("profile"), profile},
+                  {QStringLiteral("stealth"), stealth},
+                  {QStringLiteral("retrying"), retrying},
+                  {QStringLiteral("failed_steps"), QJsonArray::fromStringList(failedSteps)}};
+    for (const auto& [value, name] : kStateNames)
+        if (value == state)
+            o.insert(QStringLiteral("state"), QLatin1String(name));
+    return o;
+}
+
+ApplyStatus ApplyStatus::fromJson(const QJsonValue& v)
+{
+    const QJsonObject o = v.toObject();
+    ApplyStatus a;
+    const QString state = o.value(QStringLiteral("state")).toString();
+    for (const auto& [value, name] : kStateNames)
+        if (state == QLatin1String(name))
+            a.state = value;
+    a.profile = o.value(QStringLiteral("profile")).toString();
+    a.stealth = o.value(QStringLiteral("stealth")).toBool();
+    a.retrying = o.value(QStringLiteral("retrying")).toBool();
+    for (const QJsonValue& step : o.value(QStringLiteral("failed_steps")).toArray())
+        a.failedSteps << step.toString();
+    return a;
+}
+
 QJsonObject SystemState::toJson() const
 {
     return {{QStringLiteral("active_profile"), activeProfile},
+            {QStringLiteral("apply"), apply.toJson()},
             {QStringLiteral("active_services"), boolMapJson(activeServices)},
             {QStringLiteral("uptime_seconds"), uptimeSeconds}};
 }
@@ -135,6 +177,7 @@ SystemState SystemState::fromJson(const QJsonObject& o)
 {
     SystemState s;
     s.activeProfile = o.value(QStringLiteral("active_profile")).toString();
+    s.apply = ApplyStatus::fromJson(o.value(QStringLiteral("apply")));
     s.activeServices = boolMapFrom(o.value(QStringLiteral("active_services")), QString(), nullptr);
     s.uptimeSeconds = o.value(QStringLiteral("uptime_seconds")).toDouble();
     return s;

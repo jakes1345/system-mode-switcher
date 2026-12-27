@@ -37,6 +37,14 @@ QLabel[role="mode-banner"] {
     background-color: #111827;
     color: #475569;
 }
+/* An apply that failed, or a stealth mode not known to be in place */
+QLabel[role="mode-alert"] {
+    background-color: #f43f5e;
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 800;
+    padding: 10px 18px;
+}
 #headerButton { background: transparent; border: none; padding: 4px; border-radius: 6px; }
 #headerButton:hover { background-color: rgba(0, 212, 255, 0.1); }
 

@@ -1,6 +1,14 @@
 [Unit]
 Description=Obsidian Citadel Control Plane Hub
 After=network.target dbus.service
+# The hub re-applies the last mode as soon as it starts. Red Team needs links to
+# give a random MAC and a Tor that is already listening, so come after them when
+# they are part of this boot. None is required: without them the hub still
+# starts, and it retries a stealth mode that failed.
+After=network-online.target NetworkManager.service tor.service tor@default.service
+# Ordering only counts for units that get started, and this target is only
+# started when something wants it. Tor is not wanted: most modes keep it off.
+Wants=network-online.target
 
 [Service]
 Type=simple

@@ -5,7 +5,7 @@
 //
 // Methods:
 //   set_profile       {profile_name, force?, overrides?}  -> ProfileResponse (after the apply finished)
-//   get_state         {include_services?=true}           -> SystemState
+//   get_state         {include_services?=true}           -> SystemState (with the last apply's result)
 //   stream_telemetry  {interval_ms?=1000}                -> one TelemetryPulse reply per interval
 #pragma once
 
@@ -48,11 +48,33 @@ struct ProfileResponse {
     static ProfileResponse fromJson(const QJsonObject& o);
 };
 
+// How the last full apply went.
+struct ApplyStatus {
+    enum class State {
+        Unknown,   // the hub didn't say (older hub): never treat it as success
+        Idle,      // no profile applied since the hub started
+        Applying,
+        Ok,
+        Failed,    // at least one step that matters failed
+    };
+    State state = State::Unknown;
+    QString profile;          // the profile this is about, whatever the state
+    bool stealth = false;     // it promises Tor routing
+    bool retrying = false;    // not in place yet, and the hub keeps trying by itself
+    QStringList failedSteps;  // of the last attempt that failed
+
+    QJsonObject toJson() const;
+    static ApplyStatus fromJson(const QJsonValue& v);
+};
+
 struct SystemState {
-    QString activeProfile;
+    QString activeProfile;  // set only once its apply succeeded; see `apply` for one that didn't
+    ApplyStatus apply;
     BoolMap activeServices;
     double uptimeSeconds = 0;
 
+    // The profile the hub is working on, in place or not
+    QString profileName() const { return apply.profile.isEmpty() ? activeProfile : apply.profile; }
     QJsonObject toJson() const;
     static SystemState fromJson(const QJsonObject& o);
 };

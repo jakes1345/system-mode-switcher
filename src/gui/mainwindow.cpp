@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 
 #include "core/livestate.h"
+#include "core/modestatus.h"
 #include "core/probes.h"
 #include "notify.h"
 #include "profilesidebar.h"
@@ -35,6 +36,7 @@ namespace citadel::gui {
 namespace {
 
 constexpr int kConvergenceMs = 10000;  // after an apply, how long the switches stay as set
+constexpr int kSettleMs = 3000;
 
 QString bar(int pct)
 {
@@ -96,6 +98,11 @@ MainWindow::MainWindow(const Config& config, QWidget* parent) : QMainWindow(pare
     v->setContentsMargins(0, 0, 0, 0);
     v->setSpacing(0);
     v->addWidget(buildHeader());
+    m_alert = makeLabel(QString(), "mode-alert");
+    m_alert->setTextFormat(Qt::PlainText);
+    m_alert->setWordWrap(true);
+    m_alert->hide();
+    v->addWidget(m_alert);
 
     // ┌──────────┬──────────────┬─────────────┐
     // │ sidebar  │   panel      │  telemetry  │
@@ -121,8 +128,12 @@ MainWindow::MainWindow(const Config& config, QWidget* parent) : QMainWindow(pare
     connect(&m_telemetry, &TelemetryStream::pulse, this, &MainWindow::onPulse);
     connect(&m_telemetry, &TelemetryStream::connectedChanged, this, &MainWindow::onHubConnected);
 
-    m_autoRefresh.setInterval(30000);  // status dots only
+    m_autoRefresh.setInterval(30000);  // status dots and the mode banner
     connect(&m_autoRefresh, &QTimer::timeout, m_panel, &ServicePanel::refreshStatus);
+    connect(&m_autoRefresh, &QTimer::timeout, this, &MainWindow::syncAppliedProfile);
+    m_settle.setSingleShot(true);
+    m_settle.setInterval(kSettleMs);
+    connect(&m_settle, &QTimer::timeout, this, &MainWindow::syncAppliedProfile);
 
     setupShortcuts();
     m_panel->refreshSwitches([this] { detectActiveProfile(); });
@@ -131,20 +142,45 @@ MainWindow::MainWindow(const Config& config, QWidget* parent) : QMainWindow(pare
 
 void MainWindow::syncAppliedProfile()
 {
-    hubRequest(this, QStringLiteral("get_state"), {}, 15000, [this](bool ok, const QJsonObject& result, const QString&) {
-        if (!ok)
-            return;
-        const QString applied = proto::SystemState::fromJson(result).activeProfile;
-        const ProfileConfig* prof = applied.isEmpty() ? nullptr : m_config.profiles.find(applied);
-        m_tuning->setProfile(prof);
-        // The banner is the hub's word, not a guess from which services happen to run
-        if (prof) {
-            updateModeBanner(*prof);
-        } else {
-            m_modeBanner->setText(QStringLiteral("NO MODE APPLIED"));
-            m_modeBanner->setStyleSheet(QString());
-        }
-    });
+    const int seq = ++m_syncSeq;
+    hubRequest(this, QStringLiteral("get_state"), {{QStringLiteral("include_services"), false}}, 15000,
+               [this, seq](bool ok, const QJsonObject& result, const QString&) {
+                   if (!ok || seq != m_syncSeq)
+                       return;
+                   const proto::SystemState s = proto::SystemState::fromJson(result);
+                   showHubState(s);
+                   emit hubStateFetched(s);
+               });
+}
+
+// The banner is the hub's word, not a guess from which services happen to run
+void MainWindow::showHubState(const proto::SystemState& s)
+{
+    using Level = ModeStatus::Level;
+    const ProfileConfig* prof = m_config.profiles.find(s.profileName());
+    const ModeStatus m = describeMode(s, prof && prof->tweaks.stealthMode);
+    m_tuning->setProfile(prof);
+
+    QString style;
+    if (m.level == Level::Ok) {
+        QColor c(prof ? prof->color : QString());
+        style = QStringLiteral("QLabel { border-color: %1; color: #f1f5f9; }").arg((c.isValid() ? c : color::cyan).name());
+    } else if (m.level == Level::Failed || m.exposed) {
+        style = QStringLiteral("QLabel { background-color: %1; border-color: %1; color: #ffffff; }").arg(color::rose.name());
+    } else if (m.level != Level::None) {
+        style = QStringLiteral("QLabel { border-color: %1; color: %1; }").arg(color::amber.name());
+    }
+    m_modeBanner->setText(prof ? prof->icon + QStringLiteral("  ") + m.headline : m.headline);
+    m_modeBanner->setStyleSheet(style);
+    m_alert->setText(QStringLiteral("⚠  ") + m.detail);
+    const bool alert = m.level == Level::Failed || m.exposed;
+    m_alert->setVisible(alert);
+    m_ramCpuLabel->setVisible(!alert);  // makes room for the longer banner; the side panel shows the same
+
+    if ((m.level == Level::Busy || s.apply.retrying) && isVisible())
+        m_settle.start();
+    else
+        m_settle.stop();
 }
 
 // ── Building ────────────────────────────────────────────────────────────────
@@ -385,16 +421,6 @@ void MainWindow::selectProfile(const QString& name)
     log(QStringLiteral("Profile '%1' selected — click Apply to activate.").arg(name));
 }
 
-void MainWindow::updateModeBanner(const ProfileConfig& p)
-{
-    QColor c(p.color);
-    if (!c.isValid())
-        c = color::cyan;
-    m_modeBanner->setText(QStringLiteral("%1  %2 MODE").arg(p.icon, p.name.toUpper()));
-    m_modeBanner->setStyleSheet(
-        QStringLiteral("QLabel { border-color: %1; color: #f1f5f9; }").arg(c.name()));
-}
-
 void MainWindow::deleteProfile(const QString& name)
 {
     const ProfileConfig* prof = m_config.profiles.find(name);
@@ -523,13 +549,12 @@ void MainWindow::onApply()
     hubRequest(this, QStringLiteral("set_profile"), params, 180000,
                [this, d](bool ok, const QJsonObject& result, const QString& error) {
                    bool success = false;
-                   QStringList failed;
+                   std::optional<proto::ProfileResponse> failed;
                    if (ok) {
                        const proto::ProfileResponse r = proto::ProfileResponse::fromJson(result);
                        log(QStringLiteral("Hub Response: ") + r.message);
-                       for (const QString& line : r.output.split(u'\n'))
-                           if (line.startsWith(QStringLiteral("FAILED: ")))
-                               failed << line.mid(8);
+                       if (!r.success)
+                           failed = r;
                        if (!r.success && !r.output.isEmpty())
                            log(r.output);
                        success = r.success;
@@ -546,9 +571,10 @@ void MainWindow::onApply()
                    }
                    finishApply(success, failed);
                });
+    QTimer::singleShot(300, this, &MainWindow::syncAppliedProfile);  // show it as applying meanwhile
 }
 
-void MainWindow::finishApply(bool ok, const QStringList& failedSteps)
+void MainWindow::finishApply(bool ok, const std::optional<proto::ProfileResponse>& failure)
 {
     m_applying = false;
     m_applyBtn->setEnabled(true);
@@ -584,15 +610,14 @@ void MainWindow::finishApply(bool ok, const QStringList& failedSteps)
         lines.removeIf([](const QString& l) { return l.startsWith(QStringLiteral("Leaves alone")); });
         body = QStringLiteral("• ") + lines.join(QStringLiteral("\n• "));
         msg = QStringLiteral("✅ %1 %2 mode activated successfully.").arg(prof->icon, prof->name);
-        emit profileApplied(prof->name);
     } else if (ok) {
         body = QStringLiteral("Profile applied successfully.");
         msg = QStringLiteral("Done! Profile applied.");
-    } else if (prof && !failedSteps.isEmpty()) {
-        // The hub runs every step; one failing doesn't undo the others
-        title = QStringLiteral("%1 %2 MODE — %3 step(s) failed").arg(prof->icon, prof->name.toUpper()).arg(failedSteps.size());
-        body = QStringLiteral("Everything else was applied. Failed: ") + failedSteps.join(QStringLiteral(", "));
-        msg = QStringLiteral("⚠️ %1 applied except: %2").arg(prof->name, failedSteps.join(QStringLiteral(", ")));
+    } else if (prof && failure) {
+        const ModeStatus m = describeFailure(*prof, *failure);
+        title = prof->icon + u' ' + m.headline;
+        body = m.detail;
+        msg = QStringLiteral("⚠️ ") + m.detail;
         if (!m_logToggle->isChecked())
             m_logToggle->setChecked(true);
     } else {
@@ -610,6 +635,8 @@ void MainWindow::finishApply(bool ok, const QStringList& failedSteps)
 void MainWindow::onHubConnected(bool connected)
 {
     m_hubStatus->setText(connected ? QStringLiteral("🟢 HUB CONNECTED") : QStringLiteral("🔴 HUB OFFLINE"));
+    if (connected)  // it may have restarted, or the window was hidden for a while
+        syncAppliedProfile();
 }
 
 void MainWindow::onPulse(const proto::TelemetryPulse& p)
@@ -640,6 +667,7 @@ void MainWindow::onPulse(const proto::TelemetryPulse& p)
 void MainWindow::fullRefresh()
 {
     m_panel->refreshSwitches([this] { detectActiveProfile(); });
+    syncAppliedProfile();
     log(QStringLiteral("Status refreshed."));
 }
 

@@ -84,7 +84,9 @@ int main(int argc, char** argv)
     };
     QObject::connect(&tray, &Tray::showDashboardRequested, &window, showWindow);
     QObject::connect(&tray, &Tray::quitRequested, &app, &QApplication::quit);
-    QObject::connect(&window, &MainWindow::profileApplied, &tray, &Tray::setActiveProfile);
+    // Whoever asks the hub first tells the other
+    QObject::connect(&window, &MainWindow::hubStateFetched, &tray, &Tray::showHubState);
+    QObject::connect(&tray, &Tray::hubStateFetched, &window, &MainWindow::showHubState);
 
     // Later launches hand over to this instance
     QLocalServer instance;

@@ -34,6 +34,9 @@ struct ApplyRequest {
     // true: full profile apply (kernel/hardware tuning + services)
     // false: drift correction, only the listed services/processes
     bool fullApply = true;
+    // Another attempt at a full apply that failed: leaves out what must not
+    // happen over and over (reconnecting links, cycling swap)
+    bool retry = false;
     // Units whose runtime mask from an earlier profile should be lifted
     QStringList servicesToUnmask;
 
@@ -55,6 +58,9 @@ struct ApplyResult {
     bool ok = false;
     QString output;
 };
+
+// What went wrong, in the script's own words; never empty for a failed result
+QStringList failedSteps(const ApplyResult& r);
 
 // Run a script as root: directly when we are root, else through
 // `pkexec /usr/local/bin/citadel-apply` (admin password required).

@@ -253,7 +253,7 @@ QString lastProfilePath()
 void HubServer::handleSetProfile(QLocalSocket* sock, int id, const QJsonObject& params)
 {
     QPointer<QLocalSocket> guard(sock);
-    applyProfile(params, [guard, id](const proto::ProfileResponse& r) { send(guard, proto::okReply(id, r.toJson())); });
+    applyProfile(params, false, [guard, id](const proto::ProfileResponse& r) { send(guard, proto::okReply(id, r.toJson())); });
 }
 
 void HubServer::restoreLastProfile()
@@ -266,10 +266,13 @@ void HubServer::restoreLastProfile()
         return;
     log::info(QStringLiteral("Hub"), QStringLiteral("Restoring last profile '%1' after start")
                                          .arg(params.value(QStringLiteral("profile_name")).toString()));
-    applyProfile(params, [](const proto::ProfileResponse& r) { log::info(QStringLiteral("Hub"), r.message); });
+    applyProfile(params, true, [](const proto::ProfileResponse& r) {
+        r.success ? log::info(QStringLiteral("Hub"), r.message) : log::error(QStringLiteral("Hub"), r.message);
+    });
 }
 
-void HubServer::applyProfile(const QJsonObject& params, std::function<void(const proto::ProfileResponse&)> done)
+void HubServer::applyProfile(const QJsonObject& params, bool retryStealth,
+                             std::function<void(const proto::ProfileResponse&)> done)
 {
     reloadConfigIfChanged();
     const QJsonValue nameValue = params.value(QStringLiteral("profile_name"));
@@ -307,8 +310,8 @@ void HubServer::applyProfile(const QJsonObject& params, std::function<void(const
     const Config config = m_config;
     const ProfileConfig prof = *profile;
     Reconciler* rec = m_reconciler;
-    QMetaObject::invokeMethod(rec, [this, rec, prof, config, notes, done] {
-        const ApplyResult result = rec->setProfile(prof, config);
+    QMetaObject::invokeMethod(rec, [this, rec, prof, config, retryStealth, notes, done] {
+        const ApplyResult result = rec->setProfile(prof, config, retryStealth);
         QMetaObject::invokeMethod(this, [prof, notes, done, result] {
             proto::ProfileResponse r;
             r.success = result.ok;
@@ -329,7 +332,10 @@ void HubServer::handleGetState(QLocalSocket* sock, int id, const QJsonObject& pa
     const bool includeServices = params.value(QStringLiteral("include_services")).toBool(true);
     const std::optional<ProfileConfig> desired = m_reconciler->desired();
     proto::SystemState state;
-    state.activeProfile = desired ? desired->name : QString();
+    state.apply = m_reconciler->status();
+    // A client that only looks at this must not take a failed mode for an active one
+    if (state.apply.state == proto::ApplyStatus::State::Ok)
+        state.activeProfile = state.apply.profile;
     state.uptimeSeconds = bootUptimeSeconds();
     if (!includeServices || !desired || desired->services.isEmpty()) {
         send(sock, proto::okReply(id, state.toJson()));

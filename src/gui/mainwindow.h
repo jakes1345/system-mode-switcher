@@ -7,6 +7,7 @@
 
 #include <QMainWindow>
 #include <QTimer>
+#include <optional>
 
 class QLabel;
 class QPlainTextEdit;
@@ -30,9 +31,10 @@ public:
     void setHideOnClose(bool hide) { m_hideOnClose = hide; }
     void selectProfile(const QString& name);
     void log(const QString& message);
+    void showHubState(const proto::SystemState& s);
 
 signals:
-    void profileApplied(const QString& name);
+    void hubStateFetched(const proto::SystemState& s);
 
 protected:
     void showEvent(QShowEvent* e) override;
@@ -44,15 +46,14 @@ private:
     QWidget* buildHeader();
     QWidget* buildTelemetry();
     QWidget* buildCenter();
-    void syncAppliedProfile();  // ask the hub which profile it actually applied
+    void syncAppliedProfile();  // ask the hub which profile it applied, and whether that worked
     QWidget* buildBottomBar();
     void setupShortcuts();
     void deleteProfile(const QString& name);
     void saveProfile();
     void detectActiveProfile();
     void onApply();
-    void finishApply(bool ok, const QStringList& failedSteps = {});
-    void updateModeBanner(const ProfileConfig& p);
+    void finishApply(bool ok, const std::optional<proto::ProfileResponse>& failure);
     void onPulse(const proto::TelemetryPulse& p);
     void onHubConnected(bool connected);
     void fullRefresh();
@@ -67,9 +68,12 @@ private:
     ServicePanel* m_panel;
     TelemetryStream m_telemetry;
     QTimer m_autoRefresh;
+    QTimer m_settle;  // asks again soon, only while an apply is running or being retried
+    int m_syncSeq = 0;
 
     QLabel* m_hubStatus;
     QLabel* m_modeBanner;
+    QLabel* m_alert;  // full-width warning under the header
     QLabel* m_gpuLabel;
     QLabel* m_ramCpuLabel;
     QLabel* m_pulseCpu;
