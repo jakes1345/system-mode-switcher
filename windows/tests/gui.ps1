@@ -29,7 +29,7 @@ function Shot($name) {
     } catch { "note  no screenshot ${name}: $_" }
 }
 function Plan { ((powercfg /getactivescheme) -join ' ') -replace '.*GUID: (\S+).*', '$1' }
-function Hwnd { [W]::FindWindow('ObsidianCitadelWindow', $null) }
+function Hwnd { [W]::FindWindow('ObsidianCitadelWindow', [NullString]::Value) }
 function Press($id) { [void][W]::PostMessage((Hwnd), 0x111, [IntPtr]$id, [IntPtr]::Zero) }
 function Chromes { @(Get-Process chrome -ErrorAction SilentlyContinue).Count }
 

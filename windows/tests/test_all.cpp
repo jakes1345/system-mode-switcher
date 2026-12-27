@@ -1,5 +1,7 @@
 #include "os_windows.h"
 
+#include <dxgi.h>
+#include <pdhmsg.h>
 #include <shlobj.h>
 
 #include <algorithm>
@@ -254,8 +256,44 @@ static void testPowerPlan()
     CHECK(os.setPlan(before) && os.activePlan() == before);
 }
 
+// What Windows itself says about graphics cards, to compare with what Meters makes of it
+static void showGpuSources()
+{
+    IDXGIFactory1* f = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&f)))) {
+        IDXGIAdapter1* a = nullptr;
+        for (UINT i = 0; f->EnumAdapters1(i, &a) == S_OK; ++i) {
+            DXGI_ADAPTER_DESC1 d{};
+            a->GetDesc1(&d);
+            std::printf("dxgi: '%ls' luid %08lx:%08lx flags %u, %ls\n", d.Description, static_cast<unsigned long>(d.AdapterLuid.HighPart),
+                        static_cast<unsigned long>(d.AdapterLuid.LowPart), d.Flags, formatBytes(d.DedicatedVideoMemory).c_str());
+            a->Release();
+        }
+        f->Release();
+    }
+    for (const wchar_t* path : {L"\\GPU Adapter Memory(*)\\Dedicated Usage", L"\\GPU Engine(*)\\Utilization Percentage"}) {
+        PDH_HQUERY q = nullptr;
+        PDH_HCOUNTER c = nullptr;
+        PdhOpenQueryW(nullptr, 0, &q);
+        const auto add = static_cast<unsigned long>(PdhAddEnglishCounterW(q, path, 0, &c));
+        const auto one = static_cast<unsigned long>(PdhCollectQueryData(q));
+        Sleep(600);
+        const auto two = static_cast<unsigned long>(PdhCollectQueryData(q));
+        DWORD bytes = 0, n = 0;
+        const auto size = static_cast<unsigned long>(PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &bytes, &n, nullptr));
+        std::vector<BYTE> buf(bytes + 1);
+        auto* it = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
+        const auto get = static_cast<unsigned long>(PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &bytes, &n, it));
+        std::printf("pdh: %ls add %08lx collect %08lx %08lx size %08lx (%lu bytes) get %08lx, %lu items\n", path, add, one, two, size, bytes, get, n);
+        for (DWORD i = 0; get == 0 && i < n && i < 3; ++i)
+            std::printf("pdh:   '%ls' status %08lx value %f\n", it[i].szName, it[i].FmtValue.CStatus, it[i].FmtValue.doubleValue);
+        PdhCloseQuery(q);
+    }
+}
+
 static void testMeters()
 {
+    showGpuSources();
     Meters m;
     m.sample(true);
     Sleep(500);
