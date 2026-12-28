@@ -1,0 +1,53 @@
+name: Citadel for Windows
+
+on:
+  push:
+    paths: ['windows/**', '.github/workflows/windows.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix zip
+    - run: windows/build.sh tests
+    - uses: actions/upload-artifact@v4
+      with:
+        name: citadel-windows
+        path: |
+          windows/build/Citadel-for-Windows.zip
+          windows/build/*.exe
+          windows/tests/gui.ps1
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        part: [tests, gui]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: citadel-windows
+    - if: matrix.part == 'tests'
+      shell: pwsh
+      run: |
+        $bad = 0
+        foreach ($part in 'logic', 'apps', 'services', 'power', 'meters') { & build\tests.exe $part; if ($LASTEXITCODE) { $bad++ } }
+        Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Engine(*)\Utilization Percentage' -ErrorAction SilentlyContinue |
+          ForEach-Object CounterSamples | Select-Object -First 6 | ForEach-Object { "counter $($_.Path) = $($_.CookedValue)" }
+        exit $bad
+    - if: matrix.part == 'gui'
+      shell: pwsh
+      run: tests\gui.ps1 -Exe "$PWD\build\Citadel.exe" -Out "$PWD\shots"
+    - if: always() && matrix.part == 'gui'
+      uses: actions/upload-artifact@v4
+      with:
+        name: shots-${{ matrix.os }}
+        path: shots
