@@ -1,13 +1,35 @@
 [Unit]
 Description=Obsidian Citadel Control Plane Hub
 After=network.target dbus.service
+# The hub re-applies the last mode as soon as it starts. Red Team needs links to
+# give a random MAC and a Tor that is already listening, so come after them when
+# they are part of this boot. None is required: without them the hub still
+# starts, and it retries a stealth mode that failed.
+After=network-online.target NetworkManager.service tor.service tor@default.service
+# Ordering only counts for units that get started, and this target is only
+# started when something wants it. Tor is not wanted: most modes keep it off.
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/bin/python3 /home/jack/system-mode-switcher/services/hub/main.py
-WorkingDirectory=/home/jack/system-mode-switcher
-Environment="PYTHONPATH=/home/jack/.local/lib/python3.12/site-packages:/home/jack/system-mode-switcher"
+# Root-owned install from install.sh: nothing under /opt/obsidian-citadel is
+# writable by the desktop user.
+ExecStart=/opt/obsidian-citadel/bin/citadel-hub
+WorkingDirectory=/opt/obsidian-citadel
+# The desktop user's config — the same file the dashboard saves profiles to.
+# Only profile values are read from it; commands come from the root-owned
+# /etc/obsidian-citadel/citadel.toml (or built-in defaults).
+Environment="CITADEL_CONFIG=/home/jack/obsidian-citadel.toml"
+# Only this user (and root) may connect to /run/citadel/hub.sock
+Environment="CITADEL_USER=jack"
+RuntimeDirectory=citadel
+RuntimeDirectoryMode=0755
+# Saved pre-tuning values live in /run/citadel/prev-state; keep them across hub restarts (they reset at boot, like sysfs)
+# The MAC settings and Bluetooth state a stealth mode changes don't reset at boot: those are in /var/lib/obsidian-citadel/prev-state
+RuntimeDirectoryPreserve=yes
+Environment="CITADEL_LOG_DIR=/var/log/obsidian-citadel"
+LogsDirectory=obsidian-citadel
 Restart=always
 RestartSec=5
 

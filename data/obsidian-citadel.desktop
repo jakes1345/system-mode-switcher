@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Obsidian Citadel
+Comment=Enterprise-Grade Workstation Control — Telemetry & Mode Switching
+Exec=/opt/obsidian-citadel/bin/obsidian-citadel
+Icon=obsidian-citadel
+Terminal=false
+Type=Application
+Categories=System;Settings;
+Keywords=gaming;performance;services;profile;mode;citadel;obsidian;
+StartupNotify=true
+StartupWMClass=obsidian-citadel

@@ -15,14 +15,13 @@ chmod +x build_deb.sh
 
 This creates:
 ```
-obsidian-citadel_1.0.0_amd64.deb
+obsidian-citadel_2.0.0_amd64.deb
 ```
 
 ### Installation Test
 To test installing the generated package:
 ```bash
-sudo dpkg -i obsidian-citadel_1.0.0_amd64.deb
-sudo apt-get install -f  # resolves dependencies automatically
+sudo apt install ./obsidian-citadel_2.0.0_amd64.deb
 ```
 
 ---
@@ -36,11 +35,10 @@ curl -fsSL https://github.com/jakes1345/system-mode-switcher/raw/master/install.
 ```
 
 ### What `install.sh` Does:
-1. Detects system package manager (`apt`, `pacman`, `dnf`, `zypper`).
-2. Installs required system dependencies (`python3-gi`, `gir1.2-gtk-3.0`, `python3-grpc`, `python3-psutil`).
-3. Installs Citadel into `/opt/obsidian-citadel/`.
-4. Registers systemd service (`citadel-hub.service`) and Polkit rules (`/usr/local/bin/citadel-apply`).
-5. Installs desktop entry and high-resolution icons (`16x16` to `512x512`).
+1. Checks the build dependencies (`cmake`, `g++`, Qt 6 development files) and prints the `apt` command if any are missing.
+2. Builds the C++ binaries and installs them into `/opt/obsidian-citadel/bin/`, removing the old Python install.
+3. Registers systemd service (`citadel-hub.service`) and Polkit rules (`/usr/local/bin/citadel-apply`).
+4. Installs the desktop entry and icons (scalable SVG and 256x256 PNG).
 
 ---
 
@@ -49,16 +47,16 @@ curl -fsSL https://github.com/jakes1345/system-mode-switcher/raw/master/install.
 1. **Tag the Release**:
    ```bash
    git add .
-   git commit -m "release: Obsidian Citadel v1.0.0 — System Mode Switcher & Control Plane"
-   git tag -a v1.0.0 -m "Obsidian Citadel v1.0.0 Initial Release"
+   git commit -m "release: Obsidian Citadel v2.0.0 — System Mode Switcher & Control Plane"
+   git tag -a v2.0.0 -m "Obsidian Citadel v2.0.0 (Qt 6 / C++ rewrite)"
    git push origin main --tags
    ```
 
 2. **Create GitHub Release**:
    - Navigate to `https://github.com/jakes1345/system-mode-switcher/releases/new`.
-   - Select tag `v1.0.0`.
-   - Title: `Obsidian Citadel v1.0.0 — System Mode Switcher & Control Plane`.
-   - Attach binary asset: `obsidian-citadel_1.0.0_amd64.deb`.
+   - Select tag `v2.0.0`.
+   - Title: `Obsidian Citadel v2.0.0 — System Mode Switcher & Control Plane`.
+   - Attach binary asset: `obsidian-citadel_2.0.0_amd64.deb`.
    - Paste release notes below.
 
 ---
@@ -66,7 +64,7 @@ curl -fsSL https://github.com/jakes1345/system-mode-switcher/raw/master/install.
 ## 📝 Release Notes Template
 
 ```markdown
-# 🏰 Obsidian Citadel v1.0.0
+# 🏰 Obsidian Citadel v2.0.0
 
 Enterprise Workstation Mode Switcher & Control Plane for Linux.
 
@@ -81,9 +79,8 @@ Enterprise Workstation Mode Switcher & Control Plane for Linux.
 
 **Ubuntu / Debian / Linux Mint (.deb)**:
 ```bash
-wget https://github.com/jakes1345/system-mode-switcher/releases/download/v1.0.0/obsidian-citadel_1.0.0_amd64.deb
-sudo dpkg -i obsidian-citadel_1.0.0_amd64.deb
-sudo apt-get install -f
+wget https://github.com/jakes1345/system-mode-switcher/releases/download/v2.0.0/obsidian-citadel_2.0.0_amd64.deb
+sudo apt install ./obsidian-citadel_2.0.0_amd64.deb
 ```
 
 **Universal One-Liner (Any Linux Distro)**:

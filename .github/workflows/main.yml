@@ -7,24 +7,24 @@ on:
 
 jobs:
   build:
-    name: Build & Lint
-    runs-on: ubuntu-latest
-    
+    name: Build & Test
+    runs-on: ubuntu-24.04
+
     steps:
     - uses: actions/checkout@v4
-    
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
 
     - name: Install Dependencies
       run: |
-        sudo apt-get update && sudo apt-get install -y python3-gi gir1.2-gtk-3.0 gir1.2-notify-0.7
-        pip install psutil ruff
+        sudo apt-get update
+        sudo apt-get install -y cmake ninja-build g++ qt6-base-dev
 
-    - name: Static Analysis
-      run: ruff check switcher/
+    - name: Configure
+      run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+
+    - name: Build
+      run: cmake --build build --parallel
 
     - name: Run Tests
-      run: python -m unittest discover -s tests
+      run: ctest --test-dir build --output-on-failure
+      env:
+        QT_QPA_PLATFORM: offscreen
