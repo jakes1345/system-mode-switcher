@@ -511,11 +511,6 @@ fi)BASH")
                  .arg(q(t.thpMode), q(thpDefrag.value(t.thpMode, QStringLiteral("madvise"))));
     }
 
-    // Stealth: scratch tmpfs for the browser cache (nothing is redirected into it yet)
-    if (t.stealthMode)
-        L << sh(R"BASH(echo "Storage: Ephemeral tmpfs at /tmp/ephemeral_browsing (point your browser cache here)..."
-mkdir -p /tmp/ephemeral_browsing
-mountpoint -q /tmp/ephemeral_browsing || mount -t tmpfs -o size=2G,mode=1777,nosuid,nodev tmpfs /tmp/ephemeral_browsing || citadel_warn "ephemeral tmpfs mount failed")BASH");
     // Raise inotify watches, never lower them
     L << QStringLiteral("[ \"$(sysctl -n fs.inotify.max_user_watches 2>/dev/null || echo 0)\" -ge 1048576 ]"
                         " || sysctl -qw fs.inotify.max_user_watches=1048576 || true");

@@ -512,7 +512,8 @@ private slots:
             const QString s = buildApplyScript(r);
             for (const char* bad : {"drop_caches", "fstrim", "aa-enforce", "image prune", "apt-get clean",
                                     "daemon-reload", "modprobe", "zfs snapshot", "zpool scrub", "remount,size",
-                                    "systemctl start tlp"})
+                                    "systemctl start tlp",
+                                    "/tmp/", "mount -t"})  // root stays out of folders anyone can write to
                 QVERIFY2(!s.contains(QLatin1String(bad)), bad);
             QVERIFY(!s.split(u'\n').contains(QStringLiteral("set -e")));
         }
@@ -529,7 +530,7 @@ private slots:
         const QString s = buildApplyScript(r);
         for (const char* step : {"scaling_governor", "energy_performance_preference", "cpuset.cpus", "smp_affinity_list",
                                  "queue/scheduler", "drop_caches", "vm.dirty_ratio", "pcie_aspm", "power/control",
-                                 "vm.swappiness", "transparent_hugepage/defrag", "ephemeral_browsing",
+                                 "vm.swappiness", "transparent_hugepage/defrag",
                                  "max_user_watches", "power_dpm_force_performance_level", "802-3-ethernet.cloned-mac-address",
                                  "--to-ports 9040", "--dport 22", "rfkill block bluetooth", "oom_score_adj",
                                  "ionice -c 2"})
