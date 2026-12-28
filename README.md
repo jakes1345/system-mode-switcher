@@ -14,6 +14,8 @@ One Linux machine often does several jobs: gaming, web development, running loca
 
 It is built for, and used daily on, my own workstation. The default service list, process list and Docker Compose paths in [`src/core/config.cpp`](src/core/config.cpp) describe that machine. To match yours, list your services and processes in `/etc/obsidian-citadel/citadel.toml` (see [Security](#security)) and edit the profiles in the dashboard or `~/obsidian-citadel.toml`.
 
+On Windows? There is a smaller, separate version in [`windows/`](windows/).
+
 ## How it works
 
 ```
@@ -113,6 +115,7 @@ obsidian-citadel-cli monitor          # live telemetry
 - **Leaving Red Team undoes it, even after a reboot.** Your original MAC settings and whether Bluetooth was on are kept in `/var/lib/obsidian-citadel/prev-state` until they have been put back.
 - **The hub listens only on a unix socket**, `/run/citadel/hub.sock`, owned by the user named in `CITADEL_USER` with mode `0600`, and also checks each connecting process's uid (`SO_PEERCRED`). There is no TCP port: other machines and other local users can't reach it. Requests over 1 MiB are dropped.
 - **Commands come only from root-owned config.** The services and processes a profile may manage, including every `start_cmd` and `stop_cmd`, come from `/etc/obsidian-citadel/citadel.toml` (same TOML format, `[[service]]` and `[[process]]` tables) or the built-in defaults. That file and its directories must be owned by root and not group- or world-writable, or the hub refuses it. Your `~/obsidian-citadel.toml` and the dashboard only supply profile values: on/off for known services and processes, and checked tweak values.
+- **Processes and Docker Compose stacks run as you, not as root.** So `${HOME}` in a compose file is your home folder, and a changed compose file gains nothing from root. Your user has to be allowed to use Docker (the `docker` group on most systems); without that, the stack is reported as failed.
 - **The hub runs root-owned code.** It is a compiled binary in `/opt/obsidian-citadel/bin`, owned by root and not writable by your user. It reads your config file but parses it as untrusted data, with nesting depth and value ranges bounded.
 - **Applying changes as root outside the hub needs your password.** When the hub isn't running as root (from source, say), it applies changes through `pkexec /usr/local/bin/citadel-apply`. The PolicyKit policy ([`com.obsidian.citadel.policy`](internal/security/com.obsidian.citadel.policy)) requires an administrator password for that, cached for a few minutes (`auth_admin_keep`), and the wrapper only runs a private root-owned copy of a script owned by the user who authenticated.
 

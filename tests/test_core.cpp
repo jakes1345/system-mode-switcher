@@ -87,6 +87,14 @@ BashRun runWithFakes(const QString& script, const QHash<QString, QString>& fakes
     return {p.exitCode(), QString::fromUtf8(p.readAllStandardOutput()), QString::fromUtf8(p.readAllStandardError())};
 }
 
+// Only root can really switch user: runs the command with AS=uid:gid instead
+const QString kFakeSetpriv = QStringLiteral(R"BASH(
+while [ "${1#--}" != "$1" ]; do
+    case "$1" in --reuid=*) uid=${1#*=} ;; --regid=*) gid=${1#*=} ;; esac
+    shift
+done
+AS=$uid:$gid exec "$@")BASH");
+
 // A process whose command line reads `cmdline` (bash exec -a)
 QProcess* spawnNamed(const QString& cmdline)
 {
@@ -671,12 +679,52 @@ while [ $# -gt 0 ]; do case "$1" in -f) f=$2; shift ;; --dump-config) dump=1; sh
     void composeStacksStopBeforeDocker()
     {
         ApplyRequest r = request();
+        r.account = DesktopAccount{1234, 1234, QStringLiteral("ann"), QStringLiteral("/home/ann")};
         r.servicesToStop << QStringLiteral("docker.service");
-        r.processesToKill << defaultProcess(QStringLiteral("compose-friday-ai"));
+        r.processesToKill << proc(QStringLiteral("compose-x"), QStringLiteral("x-db"), QStringLiteral("docker compose -f /x.yml up -d"),
+                                  QStringLiteral("docker compose -f /x.yml stop"), QStringLiteral("compose"));
         const QString s = buildApplyScript(r);
-        QVERIFY(s.indexOf(QStringLiteral("FRIDAY_AI/docker-compose.yml' stop")) >= 0);
-        QVERIFY(s.indexOf(QStringLiteral("FRIDAY_AI/docker-compose.yml' stop"))
-                < s.indexOf(QStringLiteral("citadel_stop_unit docker.service")));
+        QVERIFY(s.indexOf(QStringLiteral("/x.yml stop")) >= 0);
+        QVERIFY(s.indexOf(QStringLiteral("/x.yml stop")) < s.indexOf(QStringLiteral("citadel_stop_unit docker.service")));
+    }
+
+    // A compose file is the user's: ${HOME} in it means their home, and root must not act on it
+    void composeStacksRunAsDesktopUser()
+    {
+        ApplyRequest r = request();
+        r.account = DesktopAccount{1234, 1235, QStringLiteral("ann"), QStringLiteral("/home/ann")};
+        const ProcessConfig stack = proc(QStringLiteral("compose-x"), QStringLiteral("x-db"),
+                                         QStringLiteral("docker compose -f '/my x.yml' up -d"),
+                                         QStringLiteral("docker compose -f '/my x.yml' stop"), QStringLiteral("compose"));
+        r.processesToKill << stack;
+        r.processesToStart << stack;
+        r.fullApply = false;
+        QTemporaryDir dir;
+        const QString log = dir.filePath(QStringLiteral("log"));
+        const QString docker = QStringLiteral("echo \"${AS:-root} $*\" >> \"$LOG\"; [ \"$1\" != compose ] || exit \"${RC:-0}\"");
+        const QHash<QString, QString> fakes{{QStringLiteral("docker"), docker}, {QStringLiteral("setpriv"), kFakeSetpriv}};
+        const BashRun ok = runWithFakes(buildApplyScript(r), fakes, {{QStringLiteral("LOG"), log}});
+        QVERIFY2(ok.code == 0, qPrintable(ok.out + ok.err));
+        QCOMPARE(readTextFile(log).trimmed(), QStringLiteral("1234:1235 compose -f /my x.yml stop\n1234:1235 compose -f /my x.yml up -d"));
+
+        r.processesToKill.clear();
+        const BashRun bad = runWithFakes(buildApplyScript(r), fakes, {{QStringLiteral("LOG"), log}, {QStringLiteral("RC"), QStringLiteral("1")}});
+        QCOMPARE(bad.code, 1);
+        QVERIFY2(bad.err.contains(QStringLiteral("FAILED: start compose-x")), qPrintable(bad.err));
+    }
+
+    void composeStacksNeverRunAsRootByDefault()
+    {
+        ApplyRequest r = request();  // no desktop account
+        const ProcessConfig stack = proc(QStringLiteral("compose-x"), QStringLiteral("x-db"), QStringLiteral("docker compose -f /x.yml up -d"),
+                                         QStringLiteral("docker compose -f /x.yml stop"), QStringLiteral("compose"));
+        r.processesToKill << stack;
+        r.processesToStart << stack;
+        r.fullApply = false;
+        const QString s = buildApplyScript(r);
+        QVERIFY(!s.contains(QStringLiteral("/x.yml")));
+        QVERIFY(s.contains(QStringLiteral("grep -E x-db | xargs -r docker stop")));  // still stopped, by name
+        QVERIFY(s.contains(QStringLiteral("citadel_fail 'start compose-x: no desktop user")));
     }
 
     void hostProcessesRunAsDesktopUser()
@@ -724,6 +772,7 @@ while [ $# -gt 0 ]; do case "$1" in -f) f=$2; shift ;; --dump-config) dump=1; sh
     void composeStopSurvivesMissingComposeFile()
     {
         ApplyRequest r = request();
+        r.account = DesktopAccount{1234, 1234, QStringLiteral("ann"), QStringLiteral("/home/ann")};
         r.processesToKill << proc(QStringLiteral("compose-x"), QStringLiteral("x-db"),
                                   QStringLiteral("docker compose -f /gone/x.yml up -d"),
                                   QStringLiteral("docker compose -f /gone/x.yml stop"), QStringLiteral("compose"));
@@ -737,12 +786,12 @@ while [ $# -gt 0 ]; do case "$1" in -f) f=$2; shift ;; --dump-config) dump=1; sh
             "  ps) echo x-db-1; echo unrelated;;\n"
             "  stop) shift; echo \"$@\" >> \"$LOG\"; exit \"${STOP_RC:-0}\";;\n"
             "esac");
-        BashRun ok = runWithFakes(script, {{QStringLiteral("docker"), docker}}, {{QStringLiteral("LOG"), log}});
+        const QHash<QString, QString> fakes{{QStringLiteral("docker"), docker}, {QStringLiteral("setpriv"), kFakeSetpriv}};
+        BashRun ok = runWithFakes(script, fakes, {{QStringLiteral("LOG"), log}});
         QVERIFY2(ok.code == 0, qPrintable(ok.out + ok.err));
         QCOMPARE(readTextFile(log).split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts),
                  QStringList{QStringLiteral("x-db-1")});  // by name, nothing else
-        BashRun bad = runWithFakes(script, {{QStringLiteral("docker"), docker}},
-                                   {{QStringLiteral("LOG"), log}, {QStringLiteral("STOP_RC"), QStringLiteral("1")}});
+        BashRun bad = runWithFakes(script, fakes, {{QStringLiteral("LOG"), log}, {QStringLiteral("STOP_RC"), QStringLiteral("1")}});
         QCOMPARE(bad.code, 1);
         QVERIFY(bad.err.contains(QStringLiteral("stop compose-x")));
     }

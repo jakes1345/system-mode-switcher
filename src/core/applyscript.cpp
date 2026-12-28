@@ -791,7 +791,8 @@ fi)BASH");
 QString buildApplyScript(const ApplyRequest& req)
 {
     QStringList L{QStringLiteral("#!/bin/bash"), scriptPrelude()};
-    // Host processes belong to the desktop user: root only finds and signals them
+    // Host processes and compose stacks belong to the desktop user, who can edit what they
+    // run: root only finds, signals and stops them
     const QString asUser = asUserPrefix(req);
     const QString noUser = QStringLiteral("no desktop user to run as (set CITADEL_USER)");
     auto userCmd = [&](const QString& cmd) { return asUser + QStringLiteral(" bash -c ") + q(cmd); };
@@ -820,7 +821,9 @@ QString buildApplyScript(const ApplyRequest& req)
             const QString byName = QStringLiteral("docker ps --format '{{.Names}}' 2>/dev/null | grep -E %1 "
                                                   "| xargs -r docker stop >/dev/null")
                                        .arg(q(proc.grep));
-            const QString stop = proc.stopCmd.isEmpty() ? byName : QStringLiteral("{ %1; } || %2").arg(proc.stopCmd, byName);
+            const QString stop = proc.stopCmd.isEmpty() || asUser.isEmpty()
+                ? byName
+                : QStringLiteral("%1 || %2").arg(userCmd(proc.stopCmd), byName);
             L << QStringLiteral("%1 || citadel_fail %2").arg(stop, q(QStringLiteral("stop ") + proc.id));
         } else if (!proc.stopCmd.isEmpty()) {
             if (!asUser.isEmpty())
@@ -855,7 +858,10 @@ QString buildApplyScript(const ApplyRequest& req)
         if (proc.startCmd.isEmpty())
             continue;
         if (proc.kind == u"compose") {
-            L << QStringLiteral("{ %1; } || citadel_fail %2").arg(proc.startCmd, q(QStringLiteral("start ") + proc.id));
+            if (!asUser.isEmpty())
+                L << QStringLiteral("%1 || citadel_fail %2").arg(userCmd(proc.startCmd), q(QStringLiteral("start ") + proc.id));
+            else
+                L << QStringLiteral("citadel_fail %1").arg(q(QStringLiteral("start %1: %2").arg(proc.id, noUser)));
         } else {
             const QString start = !asUser.isEmpty()
                 ? QStringLiteral("setsid %1 >/dev/null 2>&1 </dev/null &").arg(userCmd(proc.startCmd))
