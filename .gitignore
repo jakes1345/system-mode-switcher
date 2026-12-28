@@ -4,6 +4,7 @@ build-*/
 compile_commands.json
 *.deb
 build_deb_tmp/
+__pycache__/
 logs/
 *.log
 .env

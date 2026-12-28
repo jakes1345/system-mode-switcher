@@ -36,10 +36,11 @@ Everything is C++17 and Qt 6: three small binaries in `/opt/obsidian-citadel/bin
 
 ## Profiles
 
-Five profiles are built in. Every one can be edited, and you can add your own.
+Six profiles are built in. Every one can be edited, and you can add your own.
 
 | Profile | Runs | Tuning |
 |---|---|---|
+| **Balanced** | Leaves services and processes as they are | Stock desktop: undoes all kernel tuning |
 | **Gaming** | Only what a game needs: Docker, databases and web servers are stopped | `performance` CPU governor, CPU cores reserved for the game, swappiness 10, THP off, AMD GPU forced to its high performance level, higher PipeWire priority |
 | **Programming** | Docker, PostgreSQL, MySQL, Nginx, PHP-FPM, Samba, Cloudflare Tunnel | Balanced defaults |
 | **AI + Dev** | The Programming stack plus Ollama, a Qdrant vector database and a local AI assistant stack | THP `madvise` |
